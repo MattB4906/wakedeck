@@ -1894,8 +1894,8 @@ void MainWindow::showAbout() {
                                       "client.<br><br>MIT License. Uses the Qt framework %2 under the GNU LGPL v3, "
                                       "linked dynamically. The licence texts and the notice on how to obtain Qt's "
                                       "source and replace its libraries are in WakeDeck.app/Contents/Resources/Licenses. "
-                                      "Source code: <a href=\"https://github.com/MattB4906/CSCI-104-Personal-Projects\">"
-                                      "github.com/MattB4906/CSCI-104-Personal-Projects</a>.")
+                                      "Source code: <a href=\"https://github.com/MattB4906/wakedeck\">"
+                                      "github.com/MattB4906/wakedeck</a>.")
                            .arg(QCoreApplication::applicationVersion(), QString::fromLatin1(qVersion())));
 }
 

@@ -1,0 +1,22 @@
+name: Build and test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CMake, Ninja and Qt
+        run: |
+          for tool in cmake ninja qt; do brew list "$tool" >/dev/null 2>&1 || brew install --quiet "$tool"; done
+      - name: Build
+        run: make
+      - name: Test
+        run: make test

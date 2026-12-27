@@ -2,7 +2,7 @@ WakeDeck third-party notices
 ============================
 
 WakeDeck itself is released under the MIT License (see LICENSE in the
-source repository: https://github.com/MattB4906/CSCI-104-Personal-Projects).
+source repository: https://github.com/MattB4906/wakedeck).
 
 Qt
 --
