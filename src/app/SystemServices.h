@@ -11,6 +11,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QUrl>
 #include <functional>
 #include <memory>
 
@@ -57,9 +58,14 @@ class DockMenu : public QObject {
 public:
     explicit DockMenu(QObject* parent = nullptr) : QObject(parent) {}
     virtual void setState(const QStringList& profileNames, bool running, const QString& runningProfile, bool cancellable) = 0;
+    // Other apps to stream, for one computer: the one marked for Connect on
+    // Launch. Only asked for when wantsApps(), because finding them reads a file.
+    virtual bool wantsApps() const { return false; }
+    virtual void setApps(const QString& /*computer*/, const QStringList& /*apps*/) {}
 
 signals:
     void connectRequested(const QString& profileName);
+    void appRequested(const QString& profileName, const QString& app);
     void cancelRequested();
 };
 
@@ -76,6 +82,10 @@ bool systemServicesAvailable();
 std::unique_ptr<Notifier> makeDefaultNotifier();
 std::unique_ptr<DockProgress> makeDefaultDockProgress();
 std::unique_ptr<DockMenu> makeDefaultDockMenu();
+// Hands an address to the program the system has for it, Terminal for ssh.
+// False when it was not opened; always false away from cocoa.
+bool openInSystem(const QUrl& url);
+bool copyToClipboard(const QString& text);  // false without a graphical application
 
 }  // namespace wakedeck::app
 

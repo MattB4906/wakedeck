@@ -62,7 +62,7 @@ rm -rf "$BUILD_DIR/build"
 "$CMAKE" --build "$BUILD_DIR/build" --parallel
 
 step "Run every test against this build"
-(cd "$BUILD_DIR/build" && "$CTEST" --output-on-failure)
+(cd "$BUILD_DIR/build" && "$CTEST" --output-on-failure --parallel 8)
 
 VERSION=$(plutil -extract CFBundleShortVersionString raw "$BUILD_DIR/build/WakeDeck.app/Contents/Info.plist")
 STAGE="$BUILD_DIR/stage"

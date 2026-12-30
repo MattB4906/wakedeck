@@ -15,11 +15,13 @@
 namespace wakedeck::cli {
 
 // --check-host, --check-port, --check, --probe-timeout-ms, --poll-s, --timeout-s,
-// --mac, --to, --ports, --repeat, --interval-ms, --resend-s
+// --mac, --to, --ports, --repeat, --interval-ms, --resend-s, --home-device,
+// --wake-command, --wake-args, --wake-timeout-s, and the same for a backup:
+// --backup-mac, --backup-to, --backup-ports, --backup-command, --backup-args, --backup-timeout-s
 const std::set<std::string>& sessionValueFlags();
-// --local-networks (the alternative to --to)
+// --local-networks and --backup-local-networks (the alternatives to --to and --backup-to)
 const std::set<std::string>& sessionSwitchFlags();
-// --client, --client-path, --launch, --app, --client-args
+// --client, --client-path, --launch, --app, --client-args, --qualities, --quality, --ssh-user
 const std::set<std::string>& clientValueFlags();
 
 // True when any session flag or switch other than --poll-s and --timeout-s is present.
@@ -32,8 +34,14 @@ std::optional<wakedeck::ProbeTarget> probeTargetFromFlags(const Flags& flags, co
                                                           const char* portFlag, const char* kindFlag,
                                                           const char* timeoutFlag, std::string& error);
 
+// The ways to wake the computer; `wake` stays empty when no flag asks for one.
+// False: `error` says what does not fit together.
+bool wakeConfigFromFlags(const Flags& flags, std::optional<wakedeck::WakeConfig>& wake, std::string& error);
 std::optional<wakedeck::SessionConfig> sessionConfigFromFlags(const Flags& flags, std::string& error);
 bool applyTimingOverrides(const Flags& flags, wakedeck::SessionConfig& config, std::string& error);
 std::optional<wakedeck::ClientConfig> clientConfigFromFlags(const Flags& flags, std::string& error);
+
+// The lines of the usage text for the flags above that `connect` and `profile add` share.
+extern const char* const kWakeUsage;
 
 }  // namespace wakedeck::cli

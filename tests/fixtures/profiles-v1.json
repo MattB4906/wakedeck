@@ -1,0 +1,128 @@
+{
+    "profiles": [
+        {
+            "check": {
+                "host": "living-room-pc.example.net",
+                "kind": "sunshine",
+                "port": 47989,
+                "timeoutMs": 2500
+            },
+            "client": {
+                "appName": "Desktop",
+                "arguments": [
+                ],
+                "launchMode": "stream",
+                "path": "",
+                "preset": "moonlight"
+            },
+            "name": "Living Room PC",
+            "notes": "Suspends itself after 30 minutes. Città & co: \"quoted\" \\ back",
+            "overallTimeoutMs": 240000,
+            "pollIntervalMs": 4000,
+            "schemaVersion": 1,
+            "wake": {
+                "destination": "192.168.1.255",
+                "intervalMs": 50,
+                "mac": "00:00:5E:00:53:2A",
+                "method": "magicPacket",
+                "ports": [
+                    9,
+                    7,
+                    40000
+                ],
+                "repeat": 3
+            }
+        },
+        {
+            "check": {
+                "host": "office-pc.example.net",
+                "kind": "tcp",
+                "port": 3389,
+                "timeoutMs": 2000
+            },
+            "client": {
+                "appName": "",
+                "arguments": [
+                    "-a",
+                    "Windows App",
+                    "rdp://full%20address=s:{host}",
+                    ""
+                ],
+                "launchMode": "open",
+                "path": "/usr/bin/open",
+                "preset": "custom"
+            },
+            "name": "Office PC",
+            "notes": "",
+            "overallTimeoutMs": 120000,
+            "pollIntervalMs": 3000,
+            "schemaVersion": 1,
+            "wake": {
+                "destination": "office-router.example.net",
+                "intervalMs": 100,
+                "mac": "00:00:5E:00:53:2B",
+                "method": "magicPacket",
+                "ports": [
+                    9,
+                    7
+                ],
+                "repeat": 5
+            }
+        },
+        {
+            "check": {
+                "host": "192.0.2.20",
+                "kind": "tcp",
+                "port": 22,
+                "timeoutMs": 2000
+            },
+            "client": {
+                "appName": "",
+                "arguments": [
+                ],
+                "launchMode": "open",
+                "path": "",
+                "preset": "none"
+            },
+            "name": "Always On",
+            "notes": "",
+            "overallTimeoutMs": 120000,
+            "pollIntervalMs": 1500,
+            "schemaVersion": 1,
+            "wake": null
+        },
+        {
+            "check": {
+                "host": "192.0.2.21",
+                "kind": "sunshine",
+                "port": 47989,
+                "timeoutMs": 2000
+            },
+            "client": {
+                "appName": "",
+                "arguments": [
+                ],
+                "launchMode": "open",
+                "path": "/Users/player/Games/Moonlight.app",
+                "preset": "moonlight"
+            },
+            "name": "attic pc",
+            "notes": "",
+            "overallTimeoutMs": 120000,
+            "pollIntervalMs": 3000,
+            "schemaVersion": 1,
+            "wake": {
+                "destination": "192.168.7.255",
+                "intervalMs": 100,
+                "mac": "00:00:5E:00:53:2C",
+                "method": "magicPacket",
+                "ports": [
+                    9,
+                    7
+                ],
+                "repeat": 5
+            }
+        }
+    ],
+    "schemaVersion": 1
+}

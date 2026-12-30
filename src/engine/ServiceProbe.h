@@ -68,6 +68,7 @@ public:
     static ProbeResult interpretServerInfo(const QByteArray& body);
 
 private:
+    void finish(ProbeResult result);
     void finish(ProbeStatus status, const QString& detail);
 
     ProbeTarget target_;

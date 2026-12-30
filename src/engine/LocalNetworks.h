@@ -16,6 +16,7 @@ struct InterfaceDescription {
     struct Entry {
         QHostAddress ip;
         QHostAddress broadcast;  // null when the entry has none
+        int prefixLength = -1;   // the size of the network, 24 for 255.255.255.0; -1: unknown
     };
 
     QString name;
@@ -32,8 +33,11 @@ struct InterfaceDescription {
 // entries without a broadcast address skipped, duplicates removed, in order.
 QStringList chooseBroadcastAddresses(const std::vector<InterfaceDescription>& interfaces);
 
-// This Mac's interfaces from QNetworkInterface, with their IPv4 entries only.
+// Wake-on-LAN sends only to IPv4 addresses.
 std::vector<InterfaceDescription> readLocalInterfaces();
+
+// Tailscale can reach a device on the same interface directly over IPv6.
+std::vector<InterfaceDescription> readRouteInterfaces();
 
 // chooseBroadcastAddresses(readLocalInterfaces()): the default address provider.
 QStringList localBroadcastAddresses();

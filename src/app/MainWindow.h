@@ -1,11 +1,13 @@
 // MainWindow: the WakeDeck window. Saved computers on the left; on the right the
-// selected computer's settings, the Wake & Connect button, the two facts that
-// matter ("wake request" and "service") and the timeline of the current run.
-// Everything network-related goes through the engine's Session, probes, waker
-// and launcher; the window only displays what they report.
+// selected one: its state in one line, the large Connect button, the steps of
+// the run, what happened when something went wrong, and the exact details behind
+// a toggle. Each part is a small widget of its own in window/ that only shows.
+// Everything WakeDeck does to a computer goes through the RunController; the
+// window owns the saved computers and the selection, and hands the parts what
+// the controller says.
 #pragma once
 
-#include <QElapsedTimer>
+#include <QAction>
 #include <QMainWindow>
 #include <QString>
 #include <QStringList>
@@ -17,43 +19,53 @@
 #include <utility>
 #include <vector>
 
+#include "ApprovalPrompt.h"
+#include "RunController.h"
 #include "SystemServices.h"
 #include "UrlCommand.h"
-#include "engine/BatchChecker.h"
+#include "window/Outside.h"
+#include "window/WhatHappened.h"
+#include "engine/ComputerSetup.h"
 #include "engine/Moonlight.h"
 #include "engine/Profile.h"
 #include "engine/ProfileStore.h"
 #include "engine/Session.h"
 #include "engine/TimingHistory.h"
 
-class QAction;
 class QCloseEvent;
-class QFormLayout;
 class QKeyEvent;
 class QLabel;
 class QListWidget;
 class QMenu;
-class QPlainTextEdit;
-class QProgressBar;
-class QPushButton;
-class QTimer;
+class QScrollArea;
 class QWidget;
 
-namespace wakedeck {
-class ProcessWatcher;
-}
-
 namespace wakedeck::app {
+
+class ComputerListPanel;
+class DetailsView;
+class Hairline;
+class ExplanationPanel;
+class QuestionPanel;
+class RunHeader;
+class StepsView;
+class StoreWatch;
+class WelcomeView;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
 public:
     // Produces the factories for one run. Tests hand in fakes; the default uses
     // the real probes and waker and the profile's own client.
-    using FactoriesFor = std::function<SessionFactories(const Profile&)>;
+    using FactoriesFor = RunController::FactoriesFor;
 
-    explicit MainWindow(ProfileStore store, FactoriesFor factoriesFor = defaultFactories(), QWidget* parent = nullptr);
-    static FactoriesFor defaultFactories();
+    explicit MainWindow(ProfileStore store, FactoriesFor factoriesFor = nullptr, QWidget* parent = nullptr);
+    // The approvals that decide which programs may run are the ones beside `storePath`.
+    static FactoriesFor defaultFactories(const QString& storePath = ProfileStore::defaultPath());
+
+    // Asks before a computer runs a program that was never approved; tests
+    // replace the dialog with setQuestion().
+    ApprovalPrompt& approvalPrompt() { return *approvalPrompt_; }
 
     // Called when the client WakeDeck launched has closed and "Quit When Client
     // Closes" is on. The default asks the application to quit on the next turn
@@ -63,8 +75,8 @@ public:
 
     // Adjusts the configuration of each Wake & Connect run before it starts.
     // Tests use it for millisecond intervals a profile cannot hold (resends).
-    using SessionConfigHook = std::function<void(SessionConfig&)>;
-    void setSessionConfigHook(SessionConfigHook hook) { sessionConfigHook_ = std::move(hook); }
+    using SessionConfigHook = RunController::SessionConfigHook;
+    void setSessionConfigHook(SessionConfigHook hook) { runs_->setSessionConfigHook(std::move(hook)); }
 
     // "Quit When Client Closes" (Run menu): on by default, remembered with
     // QSettings under kQuitWhenClientClosesKey for the application's
@@ -72,6 +84,11 @@ public:
     static constexpr const char* kQuitWhenClientClosesKey = "quitWhenClientCloses";
     bool quitWhenClientCloses() const;
     void setQuitWhenClientCloses(bool on);
+    // "Check After Playing" (Run menu): on by default, remembered under this key.
+    // See RunController::setConfirmSleepAfterPlaying().
+    static constexpr const char* kConfirmSleepAfterPlayingKey = "confirmSleepAfterPlaying";
+    void setConfirmSleepAfterPlaying(bool on) { confirmSleepAction_->setChecked(on); }
+    void setPlaySettings(const PlaySettings& settings) { runs_->setPlaySettings(settings); }  // tests
     bool isWatchingClient() const;    // WakeDeck will quit when the watched client closes
     qint64 watchedClientPid() const;  // 0 when not watching
     qint64 ownedClientPid() const;    // the live client process WakeDeck itself started, or 0
@@ -84,8 +101,8 @@ public:
     void setNotifier(std::unique_ptr<Notifier> notifier);
     void setDockProgress(std::unique_ptr<DockProgress> dock);
     void setDockMenu(std::unique_ptr<DockMenu> dockMenu);
-    using ActivePredicate = std::function<bool()>;
-    void setAppActivePredicate(ActivePredicate isActive) { isAppActive_ = std::move(isActive); }
+    using ActivePredicate = RunController::ActivePredicate;
+    void setAppActivePredicate(ActivePredicate isActive) { runs_->setAppActivePredicate(std::move(isActive)); }
 
     // Opens a wakedeck:// link (connect, check, wake, open).
     bool openUrl(const QUrl& url, QString* error = nullptr);
@@ -122,19 +139,36 @@ public:
     using SkipPredicate = std::function<bool()>;
     void setLaunchSkipPredicate(SkipPredicate held) { launchSkipHeld_ = std::move(held); }
 
-    // The wait progress in the "This run" box (and on the Dock icon). It is
-    // updated every second; tests may shorten that.
+    // "Show details" is remembered with QSettings under kShowDetailsKey; closed by default.
+    static constexpr const char* kShowDetailsKey = "showDetails";
+    bool detailsShown() const;
+    void setDetailsShown(bool shown);
+
+    // The parts that other features fill: a question with its buttons, the menu
+    // beside Connect and the quality picker.
+    QuestionPanel* questionPanel() const { return question_; }
+    RunHeader* runHeader() const { return header_; }
+
+    // What buttons open outside WakeDeck: web pages, the Finder, Tailscale.
+    void setOutside(Outside outside) { outside_ = std::move(outside); }
+    // Tests: how long after a change of the store by someone else the list is
+    // read again, and how often to ask again while something is going on.
+    void setStoreWatchDelaysMs(int settle, int retry);
+
+    // The wait progress among the steps (and on the Dock icon). It is updated
+    // every second; tests may shorten that.
     void setProgressIntervalMs(int ms);
     bool progressVisible() const;
     QString progressText() const;
     int progressPermille() const;  // the bar's value, 0 to 1000
 
     // State, for tests and scripting.
+    const RunController& runs() const { return *runs_; }
     const std::vector<Profile>& profiles() const { return profiles_; }
     const Profile* currentProfile() const;
     QString profileNameAt(int row) const;
     // True while a Wake & Connect run or a single step (check, wake, open) is in flight.
-    bool isRunning() const { return session_ != nullptr || stepInFlight_; }
+    bool isRunning() const { return runs_->isRunning(); }
     int listCount() const;
     // Set when the profiles file could not be loaded and was left in place (for
     // example written by a newer WakeDeck): nothing is written to it then, and
@@ -144,7 +178,11 @@ public:
     QStringList timelineTexts() const;
     QString wakeStatusText() const;
     QString serviceStatusText() const;
+    // The exact explanation of what went wrong, as the details show it; the
+    // panel says it in plain words (whatHappenedText()).
     QString explanationText() const;
+    QString whatHappenedText() const;
+    QString noticeText() const;  // the line under the state, see RunController::tell()
     bool explanationVisible() const;
     bool locateOffered() const;
     QString wakeDetailsText() const;  // the selected computer's "Wake:" line in the details pane
@@ -164,7 +202,11 @@ public:
     bool loadExample(QString* error = nullptr);
 
     using MoonlightReaderFn = std::function<MoonlightReadResult()>;
-    void setMoonlightReader(MoonlightReaderFn reader) { moonlightReader_ = std::move(reader); }
+    void setMoonlightReader(MoonlightReaderFn reader) { moonlightReader_ = std::move(reader); refreshPlayChoices(); updateDockApps(); }
+    // Finds the devices at home that pass a wake request on, for the setup
+    // assistant and the editor. Until one is set, none is ever found.
+    void setHomeDeviceFinder(HomeDeviceFinder finder) { homeDeviceFinder_ = std::move(finder); }
+    void setUpComputer();  // File ▸ Set Up a Computer…: the assistant, then adds what it describes
     int importMoonlightHosts(const std::vector<MoonlightHost>& hosts, bool replaceExisting, QString* error = nullptr);
 
     void startCheckAll();
@@ -188,31 +230,44 @@ signals:
 protected:
     void showEvent(QShowEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
-    void keyPressEvent(QKeyEvent* event) override;  // Esc ends a Connect on Launch countdown
+    void keyPressEvent(QKeyEvent* event) override;  // Return: the primary action; Esc: cancel
 
 private:
     void buildUi();
+    QWidget* buildSidebar();
+    QWidget* buildComputerView();
     void buildMenus();
-    void reloadFromStore();
-    void refreshList();
+    // What the user has to be told about it is said in the window or, with
+    // `quietly`, by the caller.
+    void reloadFromStore(bool quietly = false);
+    void onStoreChangedOutside();
+    // The finished run stays on show only if asked to, for a list that was only read again.
+    void refreshList(bool keepRun = false);
     void refreshDetails();
-    void setRunning(bool running);
-    void beginStep(const Profile& profile);
-    void endStep();
-    void resetRunDisplay();
-    void startRunDisplay(const QString& profileName);
-    std::optional<TimelineEvent> cancelCountdownAndRecord();
-    const Profile* runProfile() const;  // the profile the displayed run belongs to
-    void appendTimeline(const TimelineEvent& event);
-    void onSessionEvent(const TimelineEvent& event);
-    void onSessionState(SessionState state);
-    void onSessionFinished(Outcome outcome, const QString& summary);
-    void watchClient(qint64 launchedPid, qint64 runningPid, const QString& client);  // after a successful launch
-    void stopWatchingClient();
-    void onClientExited(qint64 pid);
+    void connectRuns();
+    void refreshActions();
+    void drawRun();     // everything the controller's state() says
+    void drawClocks();  // only the countdown and the progress
+    void drawExplanation();
+    void drawStateLine();
+    void drawIntro();
+    void offerMoreTime();
+    void refreshClientNames();
+    void refreshPlayChoices();
+    void startFromWindow(UrlAction action, const QString& app = {});
+    RunFacts facts() const;  // of the selected computer and what is shown about it
+    void onExplanationAction(const QString& id);
+    // The last answer, or missing answer, of a computer since WakeDeck opened.
+    std::optional<CheckBadge> seen(const QString& name) const;
+    void rememberSeen(const QString& name, std::optional<CheckBadge> result);
+    void forgetResults(const QString& oldName, const QString& newName);
+    void forgetChangedSince(const std::vector<Profile>& before);
+    void onSelectionChanged();
+    void onListReordered();
+    void copyDetails();
+    void scrollTo(QWidget* part);
+    void start(UrlAction action, const RunOptions& options = {});  // for the selected computer
     void onQuitOptionToggled(bool on);
-    void note(const QString& text, EventKind kind = EventKind::Info);  // a timeline line stamped now
-    void showExplanation(const QString& text, bool offerLocate);
     void addNew();
     void editCurrent();
     void deleteCurrent();
@@ -223,22 +278,22 @@ private:
     void locateClient();
     void showHowWakingWorks();
     void showAbout();
-    bool saveProfiles(QString* error);
+    enum class Saved { Yes, No, Conflict };
+    // Conflict: someone else changed the store meanwhile; it has been read again
+    // and nothing is said yet. No: the user has been told why.
+    Saved trySave(QString* error);
+    bool saveProfiles(QString* error);  // a conflict is explained; the change has to be made again
+    // After a conflict: what the user typed goes into the list as it is now. As
+    // the same change where that computer is still what it was, otherwise as a
+    // computer of its own, so that nobody's changes are lost.
+    bool keepTyped(Profile typed, const QString& replaced, const std::vector<Profile>& before, QString* error);
+    ProgramApprovals approvals() const { return ProgramApprovals(ProgramApprovals::pathBeside(store_.path())); }
+    // After saving what the user typed or chose; `before` as in ProgramApprovals::approveTyped().
+    void approveTyped(const Profile* before, const Profile& after);
     bool storeWritable(QString* error);  // false (and says why) while storeRefusal_ is set
     void showError(const QString& title, const QString& text);
     void updateDockMenu();
-    void notifyRunEnded(Outcome outcome, const QString& summary);  // the "ready" notification, when it applies
-    void onNotificationsRefused();
-    void startProgress();
-    void updateProgress();
-    void stopProgress();
-    // How long this computer usually takes to answer after the wake request, in
-    // ms, learned from earlier runs; 0 = unknown, which makes the progress run
-    // against the time limit.
-    qint64 typicalWaitMs(const Profile& profile) const;
-    void forgetHistory(const QString& name);                      // a computer was deleted
-    void moveHistory(const QString& from, const QString& to);     // a computer was renamed
-    void clearBadge(const QString& name);
+    void updateDockApps();  // the marked computer's other apps
     // Connect on Launch.
     bool isLaunchMarked(const QString& name) const;
     void storeLaunchMark(const QString& name);                    // empty removes the setting
@@ -246,62 +301,43 @@ private:
     void moveLaunchMark(const QString& from, const QString& to);  // a computer was renamed
     QString listText(const QString& name) const;                  // the sidebar text: name, mark, badge
     void refreshListTexts();
-    void stopCountdown();                                         // ends it without a timeline line
-    void onCountdownEnded();
-    void updateCountdownDisplay();
+    void onCountdownEnded(const QString& name, const TimelineEvent& line);
 
     ProfileStore store_;
-    FactoriesFor factoriesFor_;
+    std::unique_ptr<RunController> runs_;  // never null while the window lives
+    ApprovalPrompt* approvalPrompt_ = nullptr;
     std::vector<Profile> profiles_;
-    Session* session_ = nullptr;  // child of this window while a run is active
-    bool stepInFlight_ = false;   // a single check, wake or open is in progress
-    QString runProfileName_;      // which computer the displayed run belongs to
-    int wakeSendCount_ = 0;       // wake requests sent in the displayed run, resends included
     QString pendingWarnings_;     // load warnings to show once the window is visible
     QString storeRefusal_;        // why the profiles file must not be written (see storeRefusal())
-    std::optional<bool> activeAtReady_;  // was WakeDeck active when the service answered (this run)?
-    // Follows the client process WakeDeck itself started last, for as long as it
-    // lives, so that a later launch that only finds it running can watch it again.
-    ProcessWatcher* clientWatcher_ = nullptr;
-    bool quitArmed_ = false;      // its exit quits WakeDeck (option on, no newer run or step)
-    QString watchedClient_;       // its description, for the timeline
+    bool storeIsNewer_ = false;   // the reason: a newer WakeDeck wrote it
+    StoreWatch* storeWatch_ = nullptr;
+    Outside outside_ = systemOutside();
+    bool clientMissing_ = false;  // looked up once, when opening the client failed
     QuitHook quitHook_;
-    SessionConfigHook sessionConfigHook_;
     QAction* quitWhenClientClosesAction_ = nullptr;
+    QAction* confirmSleepAction_ = nullptr;
 
-    QListWidget* list_ = nullptr;
-    QWidget* details_ = nullptr;
-    QLabel* emptyHint_ = nullptr;
-    QLabel* nameLabel_ = nullptr;
-    QLabel* checkLabel_ = nullptr;
-    QLabel* wakeLabel_ = nullptr;
-    QLabel* clientLabel_ = nullptr;
-    QLabel* notesLabel_ = nullptr;
-    QPushButton* wakeConnectButton_ = nullptr;
-    QPushButton* checkButton_ = nullptr;
-    QPushButton* wakeOnlyButton_ = nullptr;
-    QPushButton* openClientButton_ = nullptr;
-    QPushButton* cancelButton_ = nullptr;
-    QPushButton* keepWaitingButton_ = nullptr;
-    QPushButton* addButton_ = nullptr;
-    QPushButton* editButton_ = nullptr;
-    QPushButton* deleteButton_ = nullptr;
-    QLabel* wakeStatus_ = nullptr;
-    QLabel* serviceStatus_ = nullptr;
-    QListWidget* timeline_ = nullptr;
-    QWidget* explanationPanel_ = nullptr;
-    QPlainTextEdit* explanation_ = nullptr;
-    QPushButton* locateButton_ = nullptr;
-    QPushButton* tryAgainButton_ = nullptr;
+    // The parts of the window, see window/.
+    ComputerListPanel* sidebar_ = nullptr;
+    QListWidget* list_ = nullptr;  // the sidebar's
+    WelcomeView* welcome_ = nullptr;
+    QWidget* computerView_ = nullptr;
+    RunHeader* header_ = nullptr;
+    QuestionPanel* question_ = nullptr;
+    QScrollArea* scroll_ = nullptr;
+    QLabel* intro_ = nullptr;  // what Connect is going to do, until something runs
+    StepsView* steps_ = nullptr;
+    ExplanationPanel* explanation_ = nullptr;
+    QWidget* notesRow_ = nullptr;
+    QLabel* notes_ = nullptr;
+    DetailsView* details_ = nullptr;
+    std::map<QString, CheckBadge> seen_;  // by the computer's name, see seen()
 
-    // Notification and progress.
-    std::unique_ptr<Notifier> notifier_;
-    std::unique_ptr<DockProgress> dock_;
     std::unique_ptr<DockMenu> dockMenu_;
-    ActivePredicate isAppActive_;
     QAction* notifyWhenReadyAction_ = nullptr;
     MoonlightReaderFn moonlightReader_ = [] { return readMoonlightFile(); };
-    std::map<QString, QString> profileBadges_;
+    HomeDeviceFinder homeDeviceFinder_;
+    QAction* setUpAction_ = nullptr;
     QAction* newAction_ = nullptr;
     QAction* editAction_ = nullptr;
     QAction* duplicateAction_ = nullptr;
@@ -318,19 +354,8 @@ private:
     QAction* wakeOnlyAction_ = nullptr;
     QAction* openClientAction_ = nullptr;
     QAction* howWakingWorksAction_ = nullptr;
+    QAction* readinessAction_ = nullptr;
     QAction* quitAction_ = nullptr;
-    bool refusalNoted_ = false;      // the "switched off" line is shown once per launch (one window per launch)
-    QFormLayout* factsLayout_ = nullptr;
-    QWidget* progressRow_ = nullptr;
-    QProgressBar* progressBar_ = nullptr;
-    QLabel* progressLabel_ = nullptr;
-    QTimer* progressTimer_ = nullptr;
-    QElapsedTimer waitClock_;        // valid while the progress is shown
-    QElapsedTimer runClock_;         // since the Wake & Connect run started (the limit counts from there)
-    QElapsedTimer firstWakeClock_;   // since the run's first wake request (the learned time counts from there)
-    bool progressStartedThisRun_ = false;  // shown once per run; closing the window ends it for good
-    qint64 progressTypicalMs_ = 0;
-    qint64 progressLimitMs_ = 0;     // the run's limit, plus "Keep waiting"
 
     // Connect on Launch.
     QAction* connectOnLaunchAction_ = nullptr;
@@ -338,19 +363,13 @@ private:
     QAction* copyLinkWakeAction_ = nullptr;
     QAction* copyLinkOpenAction_ = nullptr;
     QAction* cancelRunAction_ = nullptr;
-    QLabel* onLaunchLabel_ = nullptr;
-    QFormLayout* summaryLayout_ = nullptr;
-    QLabel* countdownLabel_ = nullptr;
-    QTimer* countdownTimer_ = nullptr;      // single shot: the end of the countdown
-    QTimer* countdownTick_ = nullptr;       // refreshes the "Connecting to … in 3 s…" text
     int launchCountdownMs_ = kLaunchCountdownMs;
     SkipPredicate launchSkipHeld_;
-    QString countdownName_;                 // the computer the countdown runs for; empty when idle
     bool launchBegun_ = false;              // beginConnectOnLaunch() runs once per window
     bool linkHandled_ = false;              // a wakedeck:// link came first: it replaces the countdown
     bool storeMessage_ = false;             // the last load had a warning or was refused
+    bool listHadFocus_ = false;             // before a run locked it; it gets the focus back
     bool rebuildingList_ = false;           // refreshList() is rebuilding: selection changes are not the user's
-    std::optional<TimelineEvent> carriedLine_;  // the launch line for the action starting now
 };
 
 }  // namespace wakedeck::app

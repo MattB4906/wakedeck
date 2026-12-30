@@ -20,7 +20,7 @@ QStringList chooseBroadcastAddresses(const std::vector<InterfaceDescription>& in
     return out;
 }
 
-std::vector<InterfaceDescription> readLocalInterfaces() {
+static std::vector<InterfaceDescription> interfacesFor(bool includeIPv6) {
     std::vector<InterfaceDescription> out;
     const QList<QNetworkInterface> all = QNetworkInterface::allInterfaces();
     for (const QNetworkInterface& interface : all) {
@@ -33,12 +33,20 @@ std::vector<InterfaceDescription> readLocalInterfaces() {
         description.isLoopback = flags.testFlag(QNetworkInterface::IsLoopBack);
         description.isPointToPoint = flags.testFlag(QNetworkInterface::IsPointToPoint);
         for (const QNetworkAddressEntry& entry : interface.addressEntries()) {
-            if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol) continue;
-            description.entries.push_back(InterfaceDescription::Entry{entry.ip(), entry.broadcast()});
+            if (!includeIPv6 && entry.ip().protocol() != QAbstractSocket::IPv4Protocol) continue;
+            description.entries.push_back(InterfaceDescription::Entry{entry.ip(), entry.broadcast(), entry.prefixLength()});
         }
         out.push_back(description);
     }
     return out;
+}
+
+std::vector<InterfaceDescription> readLocalInterfaces() {
+    return interfacesFor(false);
+}
+
+std::vector<InterfaceDescription> readRouteInterfaces() {
+    return interfacesFor(true);
 }
 
 QStringList localBroadcastAddresses() {

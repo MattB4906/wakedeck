@@ -1,5 +1,5 @@
 {
-    "schemaVersion": 2,
+    "schemaVersion": 3,
     "name": "Living Room PC (example)",
     "notes": "Fictional example. Replace every value with your own before using it. The MAC comes from the range reserved for documentation and the host name from a reserved example domain.",
     "wake": {
@@ -10,7 +10,16 @@
         "ports": [9, 7],
         "repeat": 5,
         "intervalMs": 100,
-        "resendSeconds": 15
+        "resendSeconds": 15,
+        "homeDevice": "apple-tv",
+        "backup": {
+            "method": "magicPacket",
+            "destinationMode": "localNetworks",
+            "destination": "",
+            "ports": [9, 7],
+            "repeat": 5,
+            "intervalMs": 100
+        }
     },
     "check": {
         "kind": "sunshine",
@@ -25,6 +34,12 @@
         "path": "",
         "launchMode": "stream",
         "appName": "Desktop",
-        "arguments": []
+        "arguments": [],
+        "qualities": [
+            { "name": "Home", "width": 2560, "height": 1440, "fps": 120, "bitrateKbps": 80000, "hdr": "on", "codec": "auto" },
+            { "name": "Away", "width": 1920, "height": 1080, "fps": 60, "bitrateKbps": 20000, "hdr": "off", "codec": "auto" }
+        ],
+        "quality": "Away",
+        "sshUser": "player"
     }
 }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <optional>
 
+#include "ArgumentText.h"
 #include "LocalNetworks.h"
 
 namespace wakedeck {
@@ -33,6 +34,56 @@ QString destinationModeName(WakeDestination mode) {
     return mode == WakeDestination::LocalNetworks ? QStringLiteral("localNetworks") : QStringLiteral("address");
 }
 
+QString wakeMethodName(WakeMethod method) {
+    return method == WakeMethod::Command ? QStringLiteral("command") : QStringLiteral("magicPacket");
+}
+
+WakeConfig WakeConfig::command(QString program, QStringList arguments, int timeoutSeconds, int resend) {
+    WakeConfig config(MacAddress(MacAddress::Bytes{}), WakeTarget{}, WakeDestination::Address, resend);
+    config.method = WakeMethod::Command;
+    config.program = std::move(program);
+    config.arguments = std::move(arguments);
+    config.timeoutSeconds = timeoutSeconds;
+    return config;
+}
+
+std::optional<WakeConfig> WakeConfig::backupConfig() const {
+    if (!backup) return std::nullopt;
+    if (backup->method == WakeMethod::Command) {
+        return command(backup->program, backup->arguments, backup->timeoutSeconds);
+    }
+    return WakeConfig(backup->mac.value_or(mac), backup->target, backup->destinationMode, 0);
+}
+
+WakeConfig WakeConfig::forResend() const {
+    WakeConfig again = *this;
+    if (again.backup && again.backup->method == WakeMethod::Command) again.backup.reset();
+    return again;
+}
+
+QString wakeConfirms(const WakeResult& result) {
+    const QString packets = result.sent < result.total ? QStringLiteral("some packets") : QStringLiteral("the packets");
+    if (result.commands == 0) return QStringLiteral("%1 left this computer, not that the PC received them").arg(packets);
+    if (result.sent == 0) return QStringLiteral("the wake command finished, not that the PC is awake");
+    return QStringLiteral("%1 left this computer and the wake command finished, not that the PC is awake").arg(packets);
+}
+
+QString wakeCommandError(const QString& program, const QStringList& arguments, int timeoutSeconds) {
+    if (program.isEmpty()) return QStringLiteral("a command needs a program to run");
+    // A relative path would mean a different program depending on where WakeDeck is started from.
+    if (!program.startsWith(QLatin1Char('/'))) {
+        return QStringLiteral("the program must be a full path (start with /), not \"%1\"").arg(program);
+    }
+    // A program sees its arguments only up to a NUL, so what runs would not be what is shown.
+    if ((QStringList{program} + arguments).join(QString()).contains(QChar(u'\0'))) {
+        return QStringLiteral("the program and its arguments must not contain a NUL character");
+    }
+    if (timeoutSeconds < 1 || timeoutSeconds > WakeRoute::kMaxTimeoutSeconds) {
+        return QStringLiteral("the time limit must be a whole number of seconds from 1 to %1").arg(WakeRoute::kMaxTimeoutSeconds);
+    }
+    return QString();
+}
+
 QString resendSecondsError(int seconds) {
     if (seconds == 0 || (seconds >= WakeConfig::kMinResendSeconds && seconds <= WakeConfig::kMaxResendSeconds)) {
         return QString();
@@ -43,6 +94,10 @@ QString resendSecondsError(int seconds) {
 }
 
 QString describe(const WakeConfig& config) {
+    if (config.method == WakeMethod::Command) {
+        return QStringLiteral("command %1 (up to %2 s)")
+            .arg(describeCommand(config.program, config.arguments), QString::number(config.timeoutSeconds));
+    }
     const WakeTarget& target = config.target;
     const unsigned total = static_cast<unsigned>(target.ports.size()) * target.repeat;
     if (config.destinationMode == WakeDestination::LocalNetworks) {
@@ -66,6 +121,14 @@ QtWaker::QtWaker(const WakeConfig& config, BroadcastAddressProvider provider, QO
       plan_(expandWakePlan(config.target)) {}
 
 void QtWaker::start() {
+    if (config_.method == WakeMethod::Command) {
+        // Sending a packet to nowhere would look like a wake request that was made.
+        QTimer::singleShot(0, this, [this] {
+            errors_ << QStringLiteral("this computer is woken by a command, not by a magic packet");
+            finish();
+        });
+        return;
+    }
     if (config_.destinationMode == WakeDestination::LocalNetworks) {
         // Read on the next turn of the event loop, so finished() never fires
         // from inside start(), exactly like the lookup path below.
@@ -188,14 +251,15 @@ void QtWaker::finish() {
                                   ? requested
                                   : QStringLiteral("%1 (%2)").arg(requested, resolved);
         summary = allSent ? QStringLiteral("%1 packets to %2 (ports %3)").arg(sent_).arg(where, portsText())
-                          : QStringLiteral("%1 of %2 packets to %3").arg(sent_).arg(plan_.size()).arg(where);
+                          : QStringLiteral("%1 of %2 packets to %3").arg(sent_).arg(total).arg(where);
     }
     if (!errors_.isEmpty()) summary += QStringLiteral("; ") + errors_.join(QStringLiteral("; "));
-    emit finished(allSent, summary);
-}
-
-Waker* makeWaker(const WakeConfig& config, QObject* parent) {
-    return new QtWaker(config, parent);
+    WakeResult result;
+    result.sent = static_cast<int>(sent_);
+    result.total = static_cast<int>(total);
+    result.summary = summary;
+    result.errors = errors_;
+    conclude(std::move(result));
 }
 
 }  // namespace wakedeck

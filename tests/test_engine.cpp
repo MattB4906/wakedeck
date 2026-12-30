@@ -19,17 +19,20 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "engine/BatchChecker.h"
 #include "engine/Explain.h"
 #include "engine/LocalNetworks.h"
 #include "engine/Moonlight.h"
+#include "engine/MultiRouteWaker.h"
 #include "engine/Profile.h"
 #include "engine/QtWaker.h"
 #include "engine/ServiceProbe.h"
 #include "engine/Session.h"
 #include "engine/Tailscale.h"
+#include "engine/TailscalePinger.h"
 #include "engine/UrlCommand.h"
 
 using namespace wakedeck;
@@ -117,6 +120,7 @@ struct Script {
     std::optional<bool> launchOk;  // when set, a FakeLauncher with this result replaces NoLauncher
     // Resend tests: when either is set, a ScriptedWaker replaces FakeWaker.
     std::vector<bool> wakeResults;  // one per wake request; the last one repeats
+    std::vector<WakeResult> wakeReports;  // when set, a ReportingWaker answers with these; the last one repeats
     int wakeDelayMs = 0;
     int resendDelayMs = -1;         // >= 0: how long the second and later wake requests take (else wakeDelayMs)
     int sendsDone = 0;              // wake requests that finished
@@ -173,6 +177,28 @@ private:
     bool running_ = false;
 };
 
+// Answers with packet counts, as the real waker does.
+class ReportingWaker final : public Waker {
+public:
+    ReportingWaker(WakeResult result, QObject* parent) : Waker(parent), report_(std::move(result)) {}
+    void start() override {
+        QTimer::singleShot(0, this, [this] { conclude(report_); });
+    }
+
+private:
+    WakeResult report_;
+};
+
+WakeResult wakeReport(int sent, const QString& why = QString()) {
+    WakeResult result;
+    result.sent = sent;
+    result.total = 10;
+    result.summary = sent == 10 ? QStringLiteral("10 packets to 192.0.2.255 (ports 9 x5, 7 x5)")
+                                : QStringLiteral("%1 of 10 packets to 192.0.2.255; %2").arg(sent).arg(why);
+    if (!why.isEmpty()) result.errors << why;
+    return result;
+}
+
 SessionFactories fakeFactories(const std::shared_ptr<Script>& script) {
     SessionFactories factories;
     factories.probe = [script](const ProbeTarget&, QObject* parent) -> Probe* {
@@ -189,6 +215,10 @@ SessionFactories fakeFactories(const std::shared_ptr<Script>& script) {
     script->clock.start();
     factories.waker = [script](const WakeConfig&, QObject* parent) -> Waker* {
         ++script->wakersCreated;
+        if (!script->wakeReports.empty()) {
+            const std::size_t index = std::min(static_cast<std::size_t>(script->wakersCreated), script->wakeReports.size()) - 1;
+            return new ReportingWaker(script->wakeReports[index], parent);
+        }
         if (!script->wakeResults.empty() || script->wakeDelayMs > 0 || script->resendDelayMs >= 0) {
             const std::size_t index = std::min(static_cast<std::size_t>(script->wakersCreated - 1),
                                                script->wakeResults.empty() ? 0 : script->wakeResults.size() - 1);
@@ -209,6 +239,7 @@ SessionFactories fakeFactories(const std::shared_ptr<Script>& script) {
         const std::size_t index = std::min(static_cast<std::size_t>(script->readersCreated - 1), script->tailscale.size() - 1);
         return new FakeTailscaleReader(script->tailscale[index], parent, script->readersCreated > 1 ? script->lateReadMs : 0);
     };
+    factories.tailscalePinger = nullptr;  // never the real tool; pings are tested in test_diagnose
     return factories;
 }
 
@@ -233,7 +264,16 @@ struct Run {
     QString summary;
     QStringList events;
     std::vector<EventKind> kinds;
+    std::vector<TimelineEvent> timeline;
 
+    // The first event of a type; one with an empty text when there is none.
+    TimelineEvent firstOf(EventType type) const {
+        const auto it = std::find_if(timeline.begin(), timeline.end(), [type](const TimelineEvent& e) { return e.type == type; });
+        return it == timeline.end() ? TimelineEvent() : *it;
+    }
+    int countOf(EventType type) const {
+        return static_cast<int>(std::count_if(timeline.begin(), timeline.end(), [type](const TimelineEvent& e) { return e.type == type; }));
+    }
     bool hasEvent(const QString& needle) const {
         return std::any_of(events.begin(), events.end(),
                            [&](const QString& e) { return e.contains(needle, Qt::CaseInsensitive); });
@@ -246,6 +286,7 @@ Run runSession(Session& session, int timeoutMs = 5000) {
     QObject::connect(&session, &Session::timelineEvent, [&run](const TimelineEvent& e) {
         run.events << e.text;
         run.kinds.push_back(e.kind);
+        run.timeline.push_back(e);
     });
     QObject::connect(&session, &Session::finished, [&run](Outcome outcome, const QString& summary) {
         run.outcome = outcome;
@@ -281,6 +322,29 @@ const char* const kTailscaleRunning = R"({
     "nodekey:bbbb": {"HostName": "office-nas", "DNSName": "office-nas.example-tailnet.ts.net.",
                      "TailscaleIPs": ["100.64.0.11"], "Online": false,
                      "LastSeen": "2026-11-12T10:00:00.123456789Z", "OS": "linux"}
+  }
+})";
+
+// The same with everything WakeDeck reads: a sleeping PC whose login ends, a
+// small computer at home that forwards the home network, and this Mac.
+const char* const kTailscaleFull = R"({
+  "Version": "1.90.0",
+  "BackendState": "Running",
+  "Self": {"ID": "nExampleMac", "HostName": "This Mac", "DNSName": "this-mac.example-tailnet.ts.net.", "OS": "macOS",
+           "UserID": 1234567890123456, "TailscaleIPs": ["100.64.0.1"], "AllowedIPs": ["100.64.0.1/32"], "Relay": "fra",
+           "Online": true, "Active": false, "LastSeen": "0001-01-01T00:00:00Z", "KeyExpiry": "2027-02-01T08:30:00Z"},
+  "Peer": {
+    "nodekey:aaaa": {"HostName": "LIVING-ROOM-PC", "DNSName": "living-room-pc.example-tailnet.ts.net.", "OS": "windows",
+                     "UserID": 1234567890123456, "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::a"],
+                     "AllowedIPs": ["100.64.0.10/32", "fd7a:115c:a1e0::a/128"], "CurAddr": "", "Relay": "fra", "PeerRelay": "",
+                     "Online": false, "Active": false, "LastSeen": "2026-12-01T10:00:00.1Z",
+                     "Expired": true, "KeyExpiry": "2026-12-02T10:00:00Z"},
+    "nodekey:bbbb": {"HostName": "home-box", "DNSName": "home-box.example-tailnet.ts.net.", "OS": "linux",
+                     "UserID": 0, "TailscaleIPs": ["100.64.0.11"], "Tags": ["tag:home"],
+                     "AllowedIPs": ["100.64.0.11/32", "192.168.1.0/24"], "PrimaryRoutes": ["192.168.1.0/24"],
+                     "CurAddr": "203.0.113.7:41641", "Relay": "fra", "PeerRelay": "203.0.113.9:7777:vni:12",
+                     "Online": true, "Active": true, "KeyExpiry": "0001-01-01T00:00:00Z"},
+    "nodekey:cccc": {"HostName": "quiet-box", "DNSName": "quiet-box.example-tailnet.ts.net.", "TailscaleIPs": ["100.64.0.12"]}
   }
 })";
 
@@ -327,6 +391,33 @@ std::optional<TailscaleStatus> readWithTool(const QString& tool, int limitMs = P
     if (out) return std::nullopt;  // must never finish inside start()
     [[maybe_unused]] const bool finished = QTest::qWaitFor([&out] { return out.has_value(); }, waitMs);
     return out;
+}
+
+// The same for a ProcessTailscalePinger.
+std::optional<TailscalePingResult> pingWithTool(const QString& tool, const TailscalePingRequest& request, int limitMs = 0,
+                                                int waitMs = 5000) {
+    qputenv("WAKEDECK_TAILSCALE_CLI", tool.toLocal8Bit());
+    const auto restore = qScopeGuard([] { qputenv("WAKEDECK_TAILSCALE_CLI", QByteArrayLiteral("/nonexistent/wakedeck-test-tailscale")); });
+    std::optional<TailscalePingResult> out;
+    int endings = 0;
+    ProcessTailscalePinger pinger(request, nullptr, limitMs);
+    QObject::connect(&pinger, &TailscalePinger::finished, [&](const TailscalePingResult& result) {
+        out = result;
+        ++endings;
+    });
+    pinger.start();
+    if (out) return std::nullopt;  // must never finish inside start()
+    [[maybe_unused]] const bool finished = QTest::qWaitFor([&out] { return out.has_value(); }, waitMs);
+    QTest::qWait(20);
+    return endings == 1 ? out : std::nullopt;
+}
+
+TailscalePingRequest pingRequest(const QString& host, int count = 1, int timeoutMs = 3000) {
+    TailscalePingRequest request;
+    request.host = host;
+    request.count = count;
+    request.timeoutMs = timeoutMs;
+    return request;
 }
 
 QString writeScript(const QTemporaryDir& dir, const QString& name, const QByteArray& body) {
@@ -397,7 +488,40 @@ private slots:
             "<root status_code=\"200\"><state>SUNSHINE_SERVER_BUSY</state></root>");
         QVERIFY(result.ready());
         QVERIFY2(result.detail.startsWith(QStringLiteral("state busy")), qPrintable(result.detail));
-        QVERIFY(result.detail.contains(QStringLiteral("already active")));
+        // Busy means an app is open, not that somebody is streaming.
+        QVERIFY(result.detail.contains(QStringLiteral("an app is open on the PC")));
+        QVERIFY(!result.detail.contains(QStringLiteral("stream")));
+        QVERIFY(result.server.has_value());
+        QVERIFY(result.server->busy());
+        QVERIFY(!result.server->currentGame.has_value());  // not in the reply: unknown, not "nothing open"
+        QVERIFY(!result.server->codecMask.has_value());
+        QVERIFY(result.server->hostname.isEmpty());
+        QVERIFY(result.server->uniqueId.isEmpty());
+    }
+
+    void serverInfoCarriesWhatSunshineSays() {
+        const ProbeResult result = SunshineProbe::interpretServerInfo(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<root status_code=\"200\"><hostname>LIVING-ROOM-PC</hostname><appversion>7.1.431.-1</appversion>"
+            "<uniqueid>0A1B2C3D-0000-4000-8000-00005E00532A</uniqueid><HttpsPort>47984</HttpsPort>"
+            "<ServerCodecModeSupport>197377</ServerCodecModeSupport><PairStatus>0</PairStatus>"
+            "<currentgame>881448767</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>");
+        QVERIFY(result.ready());
+        QVERIFY(result.server.has_value());
+        QCOMPARE(result.server->hostname, QStringLiteral("LIVING-ROOM-PC"));
+        QCOMPARE(result.server->uniqueId, QStringLiteral("0A1B2C3D-0000-4000-8000-00005E00532A"));
+        QCOMPARE(result.server->state, QStringLiteral("busy"));
+        QVERIFY(result.server->currentGame == 881448767);
+        QVERIFY(result.server->codecMask == 197377u);  // 0x30301: H.264, HEVC and AV1, both also in 10 bits
+
+        const ProbeResult odd = SunshineProbe::interpretServerInfo(
+            "<root><currentgame>desktop</currentgame><ServerCodecModeSupport/><state>SUNSHINE_SERVER_FREE</state></root>");
+        QVERIFY(odd.ready());
+        QVERIFY(!odd.server->currentGame.has_value());
+        QVERIFY(!odd.server->codecMask.has_value());
+        QVERIFY(!odd.server->busy());
+
+        QVERIFY(!SunshineProbe::interpretServerInfo("<html/>").server.has_value());
     }
 
     void serverInfoWithoutStatusCodeIsAccepted() {
@@ -433,6 +557,7 @@ private slots:
         const ProbeResult result = runProbe(makeProbe(target, &parent));
         QCOMPARE(result.status, ProbeStatus::Ready);
         QVERIFY(result.detail.contains(QStringLiteral("accepted")));
+        QVERIFY(!result.server.has_value());
     }
 
     void tcpProbeRefused() {
@@ -454,6 +579,9 @@ private slots:
         QCOMPARE(result.status, ProbeStatus::Ready);
         QVERIFY(result.detail.contains(QStringLiteral("LIVING-ROOM-PC")));
         QCOMPARE(server.requests, 1);
+        QVERIFY(result.server.has_value());  // the structured part survives the way out of the probe
+        QCOMPARE(result.server->state, QStringLiteral("free"));
+        QVERIFY(result.server->currentGame == 0);
     }
 
     void sunshineProbeWrongService() {
@@ -544,6 +672,45 @@ private slots:
             ++received;
         }
         QCOMPARE(received, 3);
+    }
+
+    void wakerCountsWhatLeft() {
+        QUdpSocket listener;
+        QVERIFY(listener.bind(QHostAddress::LocalHost, 0));
+        WakeTarget target;
+        target.destination = "127.0.0.1";
+        target.ports = {listener.localPort(), 0};  // nothing can be sent to port 0
+        target.repeat = 2;
+        target.interval = std::chrono::milliseconds(0);
+        const auto send = [](const WakeTarget& to, QObject* parent) {
+            std::optional<bool> ok;
+            Waker* waker = makeWaker(WakeConfig{*MacAddress::parse("00:00:5E:00:53:2A"), to}, parent);
+            connect(waker, &Waker::finished, waker, [&ok](bool sent, const QString&) { ok = sent; });
+            waker->start();
+            [[maybe_unused]] const bool finished = QTest::qWaitFor([&ok] { return ok.has_value(); }, 5000);
+            return std::make_pair(ok, waker->result());
+        };
+        QObject parent;
+        const auto partly = send(target, &parent);
+        QVERIFY(partly.first == true);  // at least one packet left
+        QVERIFY(partly.second.has_value());
+        QCOMPARE(partly.second->sent, 2);
+        QCOMPARE(partly.second->total, 4);
+        QCOMPARE(partly.second->errors.size(), 2);
+        QVERIFY(partly.second->anySent() && !partly.second->allSent());
+        QVERIFY2(partly.second->summary.startsWith(QStringLiteral("2 of 4 packets to 127.0.0.1; ")), qPrintable(partly.second->summary));
+
+        target.ports = {listener.localPort()};
+        const auto whole = send(target, &parent);
+        QVERIFY(whole.first == true);
+        QVERIFY(whole.second->allSent());
+        QVERIFY(whole.second->errors.isEmpty());
+
+        target.ports = {0};
+        const auto none = send(target, &parent);
+        QVERIFY(none.first == false);
+        QCOMPARE(none.second->sent, 0);
+        QCOMPARE(none.second->total, 2);
     }
 
     void wakerRejectsEmptyPlan() {
@@ -1078,7 +1245,10 @@ private slots:
         Session session(quickConfig(false), fakeFactories(script));
         const Run run = runSession(session);
         QVERIFY(run.outcome.has_value());
-        QCOMPARE(*run.outcome, Outcome::ReadyWithoutWake);
+        // It did wait: "already ready" would be wrong.
+        QCOMPARE(*run.outcome, Outcome::ReadyAfterWaiting);
+        QCOMPARE(run.summary, QStringLiteral("Service ready after waiting 0:00; no wake request is configured, so none was sent."));
+        QCOMPARE(session.state(), SessionState::Done);
         QCOMPARE(script->wakersCreated, 0);
         QCOMPARE(script->probesCreated, 2);
         QVERIFY(run.hasEvent(QStringLiteral("No wake request configured")));
@@ -1096,6 +1266,349 @@ private slots:
         QVERIFY(run.outcome.has_value());
         QCOMPARE(*run.outcome, Outcome::Cancelled);
         QCOMPARE(session.state(), SessionState::Failed);
+    }
+
+    void readyTimesEndWhenTheServiceAnswers() {
+        // The client takes over a second to open; that is not the computer's time.
+        for (const bool withWake : {true, false}) {
+            auto script = std::make_shared<Script>();
+            script->statuses = {ProbeStatus::TimedOut, ProbeStatus::Ready};
+            script->launchOk = true;
+            script->launchDelayMs = 1200;
+            Session session(quickConfig(withWake), fakeFactories(script));
+            const Run run = runSession(session);
+            QVERIFY(run.outcome.has_value());
+            QCOMPARE(*run.outcome, withWake ? Outcome::ReadyAfterWake : Outcome::ReadyAfterWaiting);
+            QVERIFY2(run.summary.contains(QStringLiteral("0:00")), qPrintable(run.summary));
+        }
+    }
+
+    void aPartlySentWakeRequestGoesOn() {
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut, ProbeStatus::TimedOut, ProbeStatus::Ready};
+        script->wakeReports = {wakeReport(9, QStringLiteral("port 7, attempt 5: No route to host"))};
+        Session session(quickConfig(true), fakeFactories(script));
+        const Run run = runSession(session);
+        QVERIFY(run.outcome.has_value());
+        QCOMPARE(*run.outcome, Outcome::ReadyAfterWake);
+        const TimelineEvent sent = run.firstOf(EventType::WakePartlySent);
+        QCOMPARE(sent.kind, EventKind::WakeSent);  // something did leave
+        QCOMPARE(sent.text, QStringLiteral("Wake request partly sent: 9 of 10 packets to 192.0.2.255; port 7, attempt 5: No route to host"));
+        QCOMPARE(sent.sendCount, 1);
+        QCOMPARE(run.countOf(EventType::WakeSent), 0);
+        QVERIFY(session.wakeToReadyMs().has_value());
+        QVERIFY(session.observations().lastWakePartial);
+
+        // At a timeout the explanation does not claim that every packet left.
+        auto silent = std::make_shared<Script>();
+        silent->statuses = {ProbeStatus::TimedOut};
+        silent->wakeReports = script->wakeReports;
+        SessionConfig config = quickConfig(true);
+        config.overallTimeoutMs = 40;
+        Session timedOut(config, fakeFactories(silent));
+        const Run late = runSession(timedOut);
+        QVERIFY(late.outcome.has_value());
+        QCOMPARE(*late.outcome, Outcome::TimedOut);
+        QVERIFY2(late.summary.contains(QStringLiteral("some packets left this computer")), qPrintable(late.summary));
+    }
+
+    void aWakeCommandIsNotCalledPackets() {
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        WakeResult command;
+        command.commands = command.commandsTotal = 1;
+        command.summary = QStringLiteral("wake command finished (ssh)");
+        script->wakeReports = {command};
+        SessionConfig config = quickConfig(true);
+        config.overallTimeoutMs = 40;
+        Session session(config, fakeFactories(script));
+        const Run run = runSession(session);
+        QCOMPARE(run.outcome, std::optional<Outcome>(Outcome::TimedOut));
+        QCOMPARE(run.countOf(EventType::WakeSent), 1);
+        QVERIFY2(run.summary.contains(QStringLiteral("That confirms the wake command finished, not that the PC is awake.")), qPrintable(run.summary));
+        QVERIFY(!run.summary.contains(QStringLiteral("packets left")));
+    }
+
+    void aSlowRouteDoesNotHoldUpTheWait() {
+        // One route is done at once, the other one after 200 ms.
+        class SlowWaker final : public Waker {
+        public:
+            SlowWaker(std::shared_ptr<Script> script, QObject* parent) : Waker(parent), script_(std::move(script)) {}
+            void start() override {
+                script_->maxWakersInFlight = std::max(script_->maxWakersInFlight, ++script_->wakersInFlight);
+                QTimer::singleShot(0, this, [this] { announce(wakeReport(10)); });
+                QTimer::singleShot(200, this, [this] {
+                    --script_->wakersInFlight;
+                    conclude(wakeReport(10));
+                });
+            }
+
+        private:
+            std::shared_ptr<Script> script_;
+        };
+        const auto slow = [](const std::shared_ptr<Script>& script) {
+            SessionFactories factories = fakeFactories(script);
+            factories.waker = [script](const WakeConfig&, QObject* parent) -> Waker* {
+                ++script->wakersCreated;
+                return new SlowWaker(script, parent);
+            };
+            return factories;
+        };
+        auto quick = std::make_shared<Script>();
+        quick->statuses = {ProbeStatus::TimedOut, ProbeStatus::TimedOut, ProbeStatus::Ready};
+        QElapsedTimer clock;
+        clock.start();
+        Session early(quickConfig(true), slow(quick));
+        const Run ready = runSession(early);
+        QCOMPARE(ready.outcome, std::optional<Outcome>(Outcome::ReadyAfterWake));
+        QVERIFY(clock.elapsed() < 190);
+        QCOMPARE(ready.countOf(EventType::WakeSent), 1);
+
+        // Its end is a line of its own, not another request, and a repeat waits for it.
+        auto silent = std::make_shared<Script>();
+        silent->statuses = {ProbeStatus::TimedOut};
+        SessionConfig config = quickConfig(true);
+        config.resendIntervalMs = 20;
+        config.overallTimeoutMs = 350;
+        Session late(config, slow(silent));
+        const Run timedOut = runSession(late);
+        QCOMPARE(timedOut.outcome, std::optional<Outcome>(Outcome::TimedOut));
+        QCOMPARE(silent->maxWakersInFlight, 1);
+        QCOMPARE(silent->wakersCreated, 2);
+        QCOMPARE(late.observations().wakeSends, 1);
+        QVERIFY(timedOut.hasEvent(QStringLiteral("Wake request finished: ")));
+    }
+
+    void resendsWhileOnlyTheBackupCommandIsStillRunning() {
+        auto primary = std::make_shared<Script>();
+        auto backup = std::make_shared<Script>();
+        primary->statuses = {ProbeStatus::TimedOut};
+        primary->readyAfterSends = 3;
+        SessionConfig config = quickConfig(true);
+        config.wake->backup = WakeRoute{};
+        config.wake->backup->method = WakeMethod::Command;
+        config.wake->backup->program = QStringLiteral("/usr/bin/true");
+        config.resendIntervalMs = 20;
+        config.overallTimeoutMs = 600;
+        SessionFactories factories = fakeFactories(primary);
+        factories.waker = [primary, backup](const WakeConfig& wake, QObject* parent) -> Waker* {
+            ++primary->wakersCreated;
+            auto* main = new ScriptedWaker(primary, true, 30, parent);
+            if (!wake.backup) return main;
+            ++backup->wakersCreated;
+            auto* pair = new MultiRouteWaker(main, new ScriptedWaker(backup, true, 3000, parent), parent);
+            pair->setPatienceMs(1);
+            return pair;
+        };
+        Session session(config, factories);
+        const Run run = runSession(session);
+        QCOMPARE(run.outcome, std::optional<Outcome>(Outcome::ReadyAfterWake));
+        QCOMPARE(primary->maxWakersInFlight, 1);
+        QCOMPARE(backup->wakersCreated, 1);
+        QCOMPARE(backup->sendsDone, 0);
+        QCOMPARE(run.countOf(EventType::WakeSent), 3);
+        QCOMPARE(session.observations().wakeSends, 3);
+    }
+
+    void aSlowPrimaryCommandCannotOverlapItsResend() {
+        auto primary = std::make_shared<Script>();
+        primary->statuses = {ProbeStatus::TimedOut};
+        primary->readyAfterSends = 2;
+        SessionConfig config = quickConfig(true);
+        config.wake = WakeConfig::command(QStringLiteral("/usr/bin/true"), {}, 20, 5);
+        config.wake->backup = WakeRoute{};
+        config.wake->backup->method = WakeMethod::Command;
+        config.wake->backup->program = QStringLiteral("/usr/bin/true");
+        config.resendIntervalMs = 20;
+        SessionFactories factories = fakeFactories(primary);
+        factories.waker = [primary](const WakeConfig& wake, QObject* parent) -> Waker* {
+            auto* main = new ScriptedWaker(primary, true, 100, parent);
+            if (!wake.backup) return main;
+            auto* pair = new MultiRouteWaker(main, new FakeWaker(true, parent), parent);
+            pair->setPatienceMs(1);
+            return pair;
+        };
+        Session session(config, factories);
+        const Run run = runSession(session);
+        QCOMPARE(run.outcome, std::optional<Outcome>(Outcome::ReadyAfterWake));
+        QCOMPARE(primary->maxWakersInFlight, 1);
+        QCOMPARE(run.countOf(EventType::WakeSent), 2);
+    }
+
+    void aSlowCommandLeavesTimeForTheServiceToAnswer() {
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut, ProbeStatus::TimedOut, ProbeStatus::Ready};
+        SessionConfig config = quickConfig(true);
+        config.wake = WakeConfig::command(QStringLiteral("/bin/sleep"), {QStringLiteral("0.3")});
+        config.overallTimeoutMs = 180;
+        SessionFactories factories = fakeFactories(script);
+        factories.waker = makeWaker;
+        Session session(config, factories);
+        const Run run = runSession(session);
+        QCOMPARE(run.outcome, std::optional<Outcome>(Outcome::ReadyAfterWake));
+        QCOMPARE(script->probesCreated, 3);
+    }
+
+    void aStartedCommandMayHaveWokenThePcEvenIfItFailed() {
+        for (const bool timedOut : {false, true}) {
+            auto script = std::make_shared<Script>();
+            script->statuses = {ProbeStatus::TimedOut, ProbeStatus::TimedOut, ProbeStatus::Ready};
+            SessionConfig config = quickConfig(true);
+            config.wake = timedOut ? WakeConfig::command(QStringLiteral("/bin/sleep"), {QStringLiteral("10")}, 1)
+                                   : WakeConfig::command(QStringLiteral("/usr/bin/false"), {});
+            config.overallTimeoutMs = 200;
+            SessionFactories factories = fakeFactories(script);
+            factories.waker = makeWaker;
+            Session session(config, factories);
+            const Run run = runSession(session);
+            QCOMPARE(run.outcome, std::optional<Outcome>(Outcome::ReadyAfterWaiting));
+            QCOMPARE(run.countOf(EventType::WakeFailed), 1);
+            QCOMPARE(run.countOf(EventType::WakeSent), 0);
+            QVERIFY(!session.wakeToReadyMs());
+            QVERIFY(!run.hasEvent(QStringLiteral("could not be sent")));
+            QVERIFY(!run.summary.contains(QStringLiteral("no wake request is configured")));
+        }
+    }
+
+    void aCommandThatNeverStartedStillFailsAtOnce() {
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        SessionConfig config = quickConfig(true);
+        config.wake = WakeConfig::command(QStringLiteral("/nonexistent/wakedeck-test-command"), {});
+        SessionFactories factories = fakeFactories(script);
+        factories.waker = makeWaker;
+        Session session(config, factories);
+        const Run run = runSession(session);
+        QCOMPARE(run.outcome, std::optional<Outcome>(Outcome::WakeFailed));
+        QCOMPARE(script->probesCreated, 1);
+        QVERIFY(run.summary.contains(QStringLiteral("not found")));
+    }
+
+    void onlyAnEmptyFirstSendEndsTheRun() {
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        script->wakeReports = {wakeReport(0, QStringLiteral("cannot open a UDP socket"))};
+        Session session(quickConfig(true), fakeFactories(script));
+        const Run run = runSession(session);
+        QVERIFY(run.outcome.has_value());
+        QCOMPARE(*run.outcome, Outcome::WakeFailed);
+        const TimelineEvent failed = run.firstOf(EventType::WakeFailed);
+        QCOMPARE(failed.sendCount, 0);
+        QVERIFY(failed.wakeSummary.startsWith(QStringLiteral("0 of 10 packets")));
+
+        // Sent once, then nothing leaves any more, then partly again: a warning each time, and the run waits on.
+        auto later = std::make_shared<Script>();
+        later->statuses = {ProbeStatus::TimedOut};
+        later->readyAfterMs = 300;
+        later->wakeReports = {wakeReport(10), wakeReport(0, QStringLiteral("Network is down")), wakeReport(4, QStringLiteral("port 7"))};
+        SessionConfig config = quickConfig(true);
+        config.pollIntervalMs = 10;
+        config.resendIntervalMs = 30;
+        Session waiting(config, fakeFactories(later));
+        const Run second = runSession(waiting);
+        QVERIFY(second.outcome.has_value());
+        QCOMPARE(*second.outcome, Outcome::ReadyAfterWake);
+        QCOMPARE(second.countOf(EventType::WakeSent), 1);
+        QCOMPARE(second.countOf(EventType::WakeFailed), 1);
+        QCOMPARE(second.firstOf(EventType::WakeFailed).sendCount, 1);
+        QVERIFY(second.firstOf(EventType::WakePartlySent).text.startsWith(QStringLiteral("Wake request partly sent again (2nd time): 4 of 10")));
+        QCOMPARE(second.firstOf(EventType::WakePartlySent).sendCount, 2);
+    }
+
+    void eventsSayWhatTheyAreWithoutTheirText() {
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::Refused, ProbeStatus::TimedOut, ProbeStatus::Ready};
+        script->launchOk = true;
+        script->tailscale = {tailscaleWithPc(false)};
+        SessionConfig config = tailscaleConfig();
+        LearnedTiming learned;
+        learned.entries = 4;
+        learned.medianOf = 4;
+        learned.typicalMs = 30000;
+        learned.lastMs = 30000;
+        config.learned = learned;
+        Session session(config, fakeFactories(script));
+        const Run run = runSession(session);
+        QVERIFY(run.outcome.has_value());
+        const std::vector<EventType> expected = {
+            EventType::TailscaleShown, EventType::CheckStarted,  EventType::CheckNotReady, EventType::WakeSent,
+            EventType::UsualTime,      EventType::WaitStarted,   EventType::CheckNotReady, EventType::ServiceReady,
+            EventType::LaunchStarted,  EventType::Launched};
+        std::vector<EventType> types;
+        for (const TimelineEvent& e : run.timeline) types.push_back(e.type);
+        QVERIFY2(types == expected, qPrintable(run.events.join(QLatin1Char('\n'))));
+
+        QCOMPARE(run.timeline[1].detail, QStringLiteral("Sunshine at 100.64.0.10:47989"));
+        QVERIFY(run.timeline[2].checkStatus == ProbeStatus::Refused);
+        QCOMPARE(run.timeline[2].checkNumber, 1);
+        QCOMPARE(run.timeline[2].detail, QStringLiteral("refused"));
+        QCOMPARE(run.timeline[3].wakeSummary, QStringLiteral("10 packets to 192.0.2.255 (ports 9 x5, 7 x5)"));
+        QCOMPARE(run.timeline[3].sendCount, 1);
+        QVERIFY(run.timeline[6].checkStatus == ProbeStatus::TimedOut);
+        QCOMPARE(run.timeline[6].checkNumber, 2);
+        QVERIFY(run.timeline[7].checkStatus == ProbeStatus::Ready);
+        QCOMPARE(run.timeline[9].detail, QStringLiteral("fake client launched"));
+
+        auto bare = std::make_shared<Script>();
+        bare->statuses = {ProbeStatus::Ready};
+        Session noClient(quickConfig(false), fakeFactories(bare));
+        const Run none = runSession(noClient);
+        QCOMPARE(none.countOf(EventType::NothingToLaunch), 1);
+        QCOMPARE(none.countOf(EventType::Launched), 0);
+    }
+
+    void cancellingWhileTheClientOpensSaysSo() {
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut, ProbeStatus::Ready};
+        script->launchOk = true;
+        script->launchDelayMs = 100;
+        Session session(quickConfig(true), fakeFactories(script));
+        QVERIFY(!session.canCancel());  // not started
+        std::vector<std::pair<SessionState, bool>> seen;
+        connect(&session, &Session::stateChanged, &session, [&](SessionState state) {
+            seen.emplace_back(state, session.canCancel());
+            if (state == SessionState::Launching) QTimer::singleShot(10, &session, [&session] { session.cancel(); });
+        });
+        const Run run = runSession(session);
+        QVERIFY(run.outcome.has_value());
+        QCOMPARE(*run.outcome, Outcome::Cancelled);
+        QVERIFY2(run.summary.contains(QStringLiteral("while the client was being opened; it may still open")), qPrintable(run.summary));
+        const std::vector<std::pair<SessionState, bool>> expected = {{SessionState::Checking, true},
+                                                                     {SessionState::Waking, true},
+                                                                     {SessionState::Waiting, true},
+                                                                     {SessionState::Launching, false},
+                                                                     {SessionState::Failed, false}};
+        QVERIFY(seen == expected);
+        QTest::qWait(150);  // the launcher answers late: no further event, no second ending
+        QCOMPARE(run.countOf(EventType::Launched), 0);
+    }
+
+    void cancellingFromAnEventStopsWhatWouldFollow() {
+        // Cancelled as the first "not ready" is heard: no wake request leaves.
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        Session session(quickConfig(true), fakeFactories(script));
+        connect(&session, &Session::timelineEvent, &session, [&session](const TimelineEvent& e) {
+            if (e.type == EventType::CheckNotReady) session.cancel();
+        });
+        const Run run = runSession(session);
+        QCOMPARE(run.outcome.value_or(Outcome::TimedOut), Outcome::Cancelled);
+        QTest::qWait(30);
+        QCOMPARE(script->wakersCreated, 0);
+        QCOMPARE(session.state(), SessionState::Failed);
+
+        // Cancelled as "ready" is heard: no client opens.
+        auto ready = std::make_shared<Script>();
+        ready->statuses = {ProbeStatus::Ready};
+        ready->launchOk = true;
+        Session second(quickConfig(true), fakeFactories(ready));
+        connect(&second, &Session::timelineEvent, &second, [&second](const TimelineEvent& e) {
+            if (e.type == EventType::ServiceReady) second.cancel();
+        });
+        const Run stopped = runSession(second);
+        QCOMPARE(stopped.outcome.value_or(Outcome::TimedOut), Outcome::Cancelled);
+        QCOMPARE(second.state(), SessionState::Failed);
+        QCOMPARE(stopped.countOf(EventType::LaunchStarted), 0);
     }
 
     // ---- Explanation text and helpers (pure) ----
@@ -1232,8 +1745,178 @@ private slots:
         QVERIFY(!box->online);
         QVERIFY(!box->lastSeen.isValid());
         QCOMPARE(box->displayName(), QStringLiteral("game-box"));
+        // Nothing was said about it being online, so it is not called offline.
         QCOMPARE(describeTailscale(status, QStringLiteral("100.64.0.12")),
-                 QStringLiteral("Tailscale is connected; it shows game-box offline"));
+                 QStringLiteral("Tailscale is connected; it knows game-box but does not say whether it is online"));
+    }
+
+    void tailscaleReadsEveryFieldItNeeds() {
+        const TailscaleStatus status = parseTailscaleStatus(kTailscaleFull);
+        QVERIFY(status.running());
+        QCOMPARE(status.peers.size(), std::size_t(3));
+
+        QVERIFY(status.self.has_value());
+        QCOMPARE(status.self->hostName, QStringLiteral("This Mac"));
+        QCOMPARE(status.self->displayName(), QStringLiteral("this-mac"));
+        QCOMPARE(status.self->os, QStringLiteral("macOS"));
+        QVERIFY(status.self->userId == Q_INT64_C(1234567890123456));
+        QCOMPARE(status.self->keyExpiry, QDateTime(QDate(2027, 2, 1), QTime(8, 30), QTimeZone::UTC));
+        QVERIFY(!status.self->expired.has_value());  // not said: unknown, not "no"
+        QVERIFY(status.self->onlineState() == true);
+
+        const TailscalePeer* pc = findTailscalePeer(status, QStringLiteral("living-room-pc"));
+        QVERIFY(pc != nullptr);
+        QCOMPARE(pc->os, QStringLiteral("windows"));
+        QVERIFY(pc->onlineState() == false);
+        QCOMPARE(pc->lastSeen, QDateTime(QDate(2026, 12, 1), QTime(10, 0), QTimeZone::UTC));
+        QVERIFY(pc->expired == true);
+        QCOMPARE(pc->keyExpiry, QDateTime(QDate(2026, 12, 2), QTime(10, 0), QTimeZone::UTC));
+        QVERIFY(pc->active == false);
+        QVERIFY(pc->curAddr.isEmpty() && pc->peerRelay.isEmpty());
+        QCOMPARE(pc->relay, QStringLiteral("fra"));
+        QVERIFY(pc->primaryRoutes.isEmpty());
+
+        const TailscalePeer* box = findTailscalePeer(status, QStringLiteral("home-box"));
+        QVERIFY(box != nullptr);
+        QCOMPARE(box->primaryRoutes, QStringList{QStringLiteral("192.168.1.0/24")});
+        QCOMPARE(box->allowedIps, (QStringList{QStringLiteral("100.64.0.11/32"), QStringLiteral("192.168.1.0/24")}));
+        QCOMPARE(box->tags, QStringList{QStringLiteral("tag:home")});
+        QCOMPARE(box->curAddr, QStringLiteral("203.0.113.7:41641"));
+        QCOMPARE(box->peerRelay, QStringLiteral("203.0.113.9:7777:vni:12"));
+        QVERIFY(box->active == true);
+        QVERIFY(!box->keyExpiry.isValid());  // the zero time means unset
+        QVERIFY(!box->userId.has_value());
+
+        const TailscalePeer* quiet = findTailscalePeer(status, QStringLiteral("quiet-box"));
+        QVERIFY(quiet != nullptr);
+        QVERIFY(!quiet->onlineState().has_value());
+        QVERIFY(!quiet->active.has_value());
+        QVERIFY(!quiet->expired.has_value());
+        QVERIFY(!quiet->keyExpiry.isValid());
+        QVERIFY(quiet->os.isEmpty());
+
+        QVERIFY(!parseTailscaleStatus("{\"BackendState\": \"NeedsLogin\", \"Self\": null}").self.has_value());
+    }
+
+    void sessionDoesNotCallAnUnknownStateOffline() {
+        TailscaleStatus status = tailscaleWithPc(false);
+        status.peers.front().onlineUnknown = true;
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        script->tailscale = {status};
+        SessionConfig config = tailscaleConfig();
+        config.overallTimeoutMs = 30;
+        Session session(config, fakeFactories(script));
+        const Run run = runSession(session);
+        QVERIFY(run.outcome.has_value());
+        QCOMPARE(*run.outcome, Outcome::TimedOut);
+        QVERIFY(session.observations().tailscale == TailscaleAtTimeout::NotRead);
+        QVERIFY(!run.summary.contains(QStringLiteral("offline")));
+    }
+
+    // ---- Tailscale: ping ----
+
+    void pingReadsEveryKindOfAnswer() {
+        const TailscalePingResult result = parseTailscalePing(
+            "ping \"100.64.0.10\" timed out\n"
+            "pong from living-room-pc (100.64.0.10) via DERP(fra) in 242ms\r\n"
+            "pong from living-room-pc (100.64.0.10) via peer-relay(203.0.113.9:7777:vni:12) in 1.204s\n"
+            "a line from a later version\n"
+            "pong from living-room-pc (100.64.0.10) via 203.0.113.7:41641 in 38ms\n"
+            "pong from living-room-pc (100.64.0.10) via [2001:db8::7]:41641 in 1m0.5s\n");
+        QVERIFY(result.answered());
+        QVERIFY(!result.noReply());
+        QCOMPARE(result.unanswered, 1);
+        QCOMPARE(result.pongs.size(), std::size_t(4));
+        QVERIFY(result.pongs[0].path == TailscalePath::Derp);
+        QCOMPARE(result.pongs[0].via, QStringLiteral("fra"));
+        QVERIFY(result.pongs[0].milliseconds == 242);
+        QVERIFY(result.pongs[1].path == TailscalePath::PeerRelay);
+        QCOMPARE(result.pongs[1].via, QStringLiteral("203.0.113.9:7777:vni:12"));
+        QVERIFY(result.pongs[1].milliseconds == 1204);
+        QVERIFY(result.pongs[2].path == TailscalePath::Direct);
+        QCOMPARE(result.pongs[2].via, QStringLiteral("203.0.113.7:41641"));
+        QVERIFY(result.pongs[2].milliseconds == 38);
+        QVERIFY(result.last()->path == TailscalePath::Direct);
+        QVERIFY(result.last()->milliseconds == 60500);
+
+        // An answer all the same, by a way or in a time WakeDeck cannot read.
+        const TailscalePingResult odd = parseTailscalePing("pong from pc (100.64.0.10) via carrier-pigeon in ages\n"
+                                                           "pong from pc (100.64.0.10) via DERP(fra)\n");
+        QCOMPARE(odd.pongs.size(), std::size_t(2));
+        QVERIFY(odd.pongs[0].path == TailscalePath::Unknown);
+        QVERIFY(!odd.pongs[0].milliseconds.has_value());
+        QVERIFY(odd.pongs[1].path == TailscalePath::Derp);
+        QVERIFY(!odd.pongs[1].milliseconds.has_value());
+
+        const TailscalePingResult silent = parseTailscalePing("ping \"100.64.0.10\" timed out\nno reply\n");
+        QVERIFY(silent.noReply() && !silent.answered());
+        QVERIFY(silent.last() == nullptr);
+
+        for (const char* text : {"", "no matching peer\n", "peer's node key has expired\n", "\xff\xfe\n"}) {
+            const TailscalePingResult nothing = parseTailscalePing(text);
+            QVERIFY2(!nothing.answered() && !nothing.noReply(), text);  // no information, not "no answer"
+        }
+    }
+
+    void pingRunsTheToolWithItsOptions() {
+        QTemporaryDir dir;
+        const TailscalePingRequest request = pingRequest(QStringLiteral(" 100.64.0.10 "), 2, 1500);
+        QCOMPARE(ProcessTailscalePinger::arguments(request),
+                 (QStringList{QStringLiteral("ping"), QStringLiteral("--c"), QStringLiteral("2"), QStringLiteral("--timeout"),
+                              QStringLiteral("1500ms"), QStringLiteral("--until-direct=false"), QStringLiteral("100.64.0.10")}));
+        TailscalePingRequest direct = request;
+        direct.untilDirect = true;
+        QVERIFY(ProcessTailscalePinger::arguments(direct).contains(QStringLiteral("--until-direct=true")));
+        QCOMPARE(ProcessTailscalePinger::arguments(pingRequest(QStringLiteral("pc"), 0))[2], QStringLiteral("1"));  // never endless
+        QCOMPARE(ProcessTailscalePinger::defaultLimitMs(request), 7000);
+        // A relayed answer ends with an error code; it is still an answer.
+        const QString tool = writeScript(dir, QStringLiteral("tailscale"),
+                                         "[ \"$TAILSCALE_BE_CLI\" = 1 ] || exit 8\n"
+                                         "[ \"$*\" = \"ping --c 2 --timeout 1500ms --until-direct=false 100.64.0.10\" ] || exit 9\n"
+                                         "echo 'pong from pc (100.64.0.10) via DERP(fra) in 41ms'\n"
+                                         "echo 'direct connection not established' >&2\nexit 1\n");
+        const auto result = pingWithTool(tool, request);
+        QVERIFY(result.has_value());
+        QVERIFY2(result->answered(), qPrintable(result->error));
+        QVERIFY(result->last()->milliseconds == 41);
+        QVERIFY(result->error.isEmpty());
+    }
+
+    void pingStopsAtItsLimitAndKeepsWhatCame() {
+        QTemporaryDir dir;
+        QElapsedTimer clock;
+        clock.start();
+        const QString talking = writeScript(dir, QStringLiteral("talking"),
+                                            "echo 'pong from pc (100.64.0.10) via DERP(fra) in 41ms'\nexec sleep 30\n");
+        const auto some = pingWithTool(talking, pingRequest(QStringLiteral("100.64.0.10"), 5), 800, 10000);
+        QVERIFY(some.has_value());
+        QVERIFY(some->answered());
+
+        const auto none = pingWithTool(writeScript(dir, QStringLiteral("silent"), "exec sleep 30\n"),
+                                       pingRequest(QStringLiteral("100.64.0.10")), 300, 10000);
+        QVERIFY(none.has_value());
+        QVERIFY(!none->answered() && !none->noReply());
+        QVERIFY2(none->error.contains(QStringLiteral("did not answer within 300 ms")), qPrintable(none->error));
+        QVERIFY(clock.elapsed() < 20000);  // ended by the limits, not by the tools
+    }
+
+    void pingWithoutAnythingToAsk() {
+        const auto missing = pingWithTool(QStringLiteral("/nonexistent/wakedeck-test-tailscale"), pingRequest(QStringLiteral("100.64.0.10")));
+        QVERIFY(missing.has_value());
+        QVERIFY(!missing->answered() && !missing->noReply());
+        QVERIFY(missing->error.contains(QStringLiteral("not found")));
+
+        // An address that would read as an option never reaches the tool.
+        QTemporaryDir dir;
+        const QString marker = dir.filePath(QStringLiteral("ran"));
+        const QString tool = writeScript(dir, QStringLiteral("tailscale"), "touch '" + marker.toLocal8Bit() + "'\n");
+        for (const char* host : {"", "  ", "--help"}) {
+            const auto refused = pingWithTool(tool, pingRequest(QString::fromLatin1(host)));
+            QVERIFY(refused.has_value());
+            QVERIFY(!refused->error.isEmpty());
+        }
+        QVERIFY(!QFileInfo::exists(marker));
     }
 
     void tailscaleGarbageIsUnavailable() {
@@ -1270,6 +1953,16 @@ private slots:
         QVERIFY2(status->available, qPrintable(status->error));
         QCOMPARE(status->backendState, QStringLiteral("Running"));
         QCOMPARE(status->peers.size(), std::size_t(2));
+    }
+
+    void tailscaleReaderAsksForTheToolNotTheApp() {
+        // The program in Tailscale.app decides by this variable when no terminal is around it.
+        QTemporaryDir dir;
+        const QString tool = writeScript(dir, QStringLiteral("tailscale"),
+                                         "[ \"$TAILSCALE_BE_CLI\" = 1 ] || exit 8\necho '{\"BackendState\": \"Stopped\"}'\n");
+        const auto status = readWithTool(tool);
+        QVERIFY(status.has_value());
+        QVERIFY2(status->available, qPrintable(status->error));
     }
 
     void tailscaleReaderStopsASlowTool() {
@@ -1753,6 +2446,100 @@ private slots:
         const auto noAddrResult = readMoonlightSettings(noAddrSettings, noAddrPath);
         QVERIFY(!noAddrResult.ok);
         QVERIFY(noAddrResult.hosts.empty());
+    }
+
+    void moonlightReadsUuidPairingAndAppIds() {
+        // Both ways the list of apps can be stored, in both kinds of file.
+        for (const char* file : {"moonlight.ini", "moonlight.plist"}) {
+            QTemporaryDir dir;
+            const QString path = dir.filePath(QString::fromLatin1(file));
+            {
+                QSettings settings(path, path.endsWith(QStringLiteral(".ini")) ? QSettings::IniFormat : QSettings::NativeFormat);
+                settings.setValue(QStringLiteral("certificate"), QByteArrayLiteral("INVENTED CLIENT CERTIFICATE"));
+                settings.setValue(QStringLiteral("key"), QByteArrayLiteral("INVENTED CLIENT KEY"));
+                settings.beginWriteArray(QStringLiteral("hosts"));
+                settings.setArrayIndex(0);
+                settings.setValue(QStringLiteral("hostname"), QStringLiteral("LIVING-ROOM-PC"));
+                settings.setValue(QStringLiteral("uuid"), QStringLiteral("0A1B2C3D-0000-4000-8000-00005E00532A"));
+                settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.1.10"));
+                settings.setValue(QStringLiteral("srvcert"), QByteArrayLiteral("INVENTED SERVER CERTIFICATE"));
+                settings.beginWriteArray(QStringLiteral("apps"));
+                settings.setArrayIndex(0);
+                settings.setValue(QStringLiteral("name"), QStringLiteral("Desktop"));
+                settings.setValue(QStringLiteral("id"), 881448767);
+                settings.setValue(QStringLiteral("hidden"), false);
+                settings.setArrayIndex(1);
+                settings.setValue(QStringLiteral("name"), QStringLiteral("Old Game"));
+                settings.setValue(QStringLiteral("id"), 1093255277);
+                settings.setValue(QStringLiteral("hidden"), true);
+                settings.setArrayIndex(2);
+                settings.setValue(QStringLiteral("name"), QStringLiteral("No Id"));
+                settings.endArray();
+                settings.setArrayIndex(1);
+                settings.setValue(QStringLiteral("hostname"), QStringLiteral("OFFICE-PC"));
+                settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.1.20"));
+                settings.setValue(QStringLiteral("srvcert"), QByteArray());  // not paired: the field is there, empty
+                settings.setValue(QStringLiteral("apps"),
+                                  QVariantList{QVariantMap{{QStringLiteral("name"), QStringLiteral("Desktop")},
+                                                           {QStringLiteral("id"), 5}}});
+                settings.setArrayIndex(2);
+                settings.setValue(QStringLiteral("hostname"), QStringLiteral("BARE-PC"));
+                settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.1.30"));
+                settings.endArray();
+                settings.sync();
+            }
+            const auto result = readMoonlightFile(path);
+            QVERIFY2(result.ok, qPrintable(result.error));
+            QCOMPARE(result.hosts.size(), std::size_t(3));
+            const MoonlightHost& living = result.hosts[0];
+            QCOMPARE(living.uuid, QStringLiteral("0A1B2C3D-0000-4000-8000-00005E00532A"));
+            QVERIFY(living.serverCertificateSaved);
+            QCOMPARE(living.apps, (QStringList{QStringLiteral("Desktop"), QStringLiteral("No Id")}));  // as before
+            QCOMPARE(living.appList.size(), std::size_t(3));
+            QVERIFY(living.appList[0].id == 881448767);
+            QVERIFY(!living.appList[0].hidden);
+            QVERIFY(living.appList[1].hidden);
+            QVERIFY(!living.appList[2].id.has_value());
+            QVERIFY(!result.hosts[1].serverCertificateSaved);
+            QCOMPARE(result.hosts[1].appList.size(), std::size_t(1));
+            QVERIFY(result.hosts[1].appList[0].id == 5);
+            QVERIFY(!result.hosts[2].serverCertificateSaved);
+            QVERIFY(result.hosts[2].uuid.isEmpty());
+        }
+    }
+
+    void moonlightHostAndAppLookups() {
+        MoonlightHost living;
+        living.name = QStringLiteral("LIVING-ROOM-PC");
+        living.uuid = QStringLiteral("0A1B2C3D-0000-4000-8000-00005E00532A");
+        living.localAddress = QStringLiteral("192.168.1.10");
+        living.remoteAddress = QStringLiteral("pc.example.net");
+        living.appList = {{881448767, QStringLiteral("Desktop"), false}, {7, QStringLiteral("Old Game"), true}, {std::nullopt, QStringLiteral("No Id"), false}};
+        MoonlightHost office;
+        office.name = QStringLiteral("OFFICE-PC");
+        office.manualAddress = QStringLiteral("192.168.1.20");
+        const std::vector<MoonlightHost> hosts = {living, office};
+        const auto found = [&hosts](const char* id, const char* address, const char* name) {
+            const MoonlightHost* host = findMoonlightHost(hosts, QString::fromLatin1(id), QString::fromLatin1(address), QString::fromLatin1(name));
+            return host ? host->name : QString();
+        };
+        // The id wins over the address, the address over the name.
+        QCOMPARE(found("0a1b2c3d-0000-4000-8000-00005e00532a", "192.168.1.20", "OFFICE-PC"), QStringLiteral("LIVING-ROOM-PC"));
+        QCOMPARE(found("unknown-id", " 192.168.1.20 ", "LIVING-ROOM-PC"), QStringLiteral("OFFICE-PC"));
+        QCOMPARE(found("", "PC.example.net", ""), QStringLiteral("LIVING-ROOM-PC"));
+        QCOMPARE(found("", "192.0.2.99", "office-pc"), QStringLiteral("OFFICE-PC"));
+        QVERIFY(found("", "", "").isEmpty());  // the office PC has no uuid: empty matches nothing
+        QVERIFY(found("unknown-id", "192.0.2.99", "Other").isEmpty());
+        QVERIFY(findMoonlightHost({}, QStringLiteral("x"), QStringLiteral("y"), QStringLiteral("z")) == nullptr);
+
+        QVERIFY(moonlightAppById(living, 881448767) != nullptr);
+        QCOMPARE(moonlightAppById(living, 881448767)->name, QStringLiteral("Desktop"));
+        QVERIFY(moonlightAppById(living, 7)->hidden);  // named, and the caller sees that it is hidden
+        QVERIFY(moonlightAppById(living, 0) == nullptr);
+        QVERIFY(moonlightAppById(living, 99) == nullptr);
+        QVERIFY(moonlightAppByName(living, QStringLiteral(" desktop "))->id == 881448767);
+        QVERIFY(moonlightAppByName(living, QStringLiteral("Unknown")) == nullptr);
+        QVERIFY(moonlightAppByName(living, QString()) == nullptr);
     }
 
     void moonlightAppChoicesMatchTheComputer() {

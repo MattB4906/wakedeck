@@ -12,19 +12,37 @@
 #include <QString>
 #include <QStringList>
 #include <functional>
+#include <optional>
 #include <vector>
-
-class QProcess;
-class QTimer;
 
 namespace wakedeck {
 
+class TailscaleTool;
+
+// One device as Tailscale shows it. What the answer did not say stays unknown:
+// an empty text or list, an invalid time, an empty optional. Tailscale leaves
+// several fields out when they are empty or false, so unknown is not "no".
 struct TailscalePeer {
     QString hostName;     // "HostName", as the device reports it
     QString dnsName;      // "DNSName", e.g. "living-room-pc.example-tailnet.ts.net." (trailing dot kept)
     QStringList addresses;  // "TailscaleIPs"
-    bool online = false;  // "Online"
+    bool online = false;  // "Online"; false also when the answer did not say, see onlineState()
+    bool onlineUnknown = false;  // the answer had no "Online"
     QDateTime lastSeen;   // "LastSeen"; invalid when missing, unparsable or the zero time (year 1)
+
+    QString os;            // "OS", e.g. "windows"
+    QDateTime keyExpiry;   // "KeyExpiry", when its login ends or ended; invalid: none reported, not "never"
+    std::optional<bool> expired;  // "Expired": its login has ended
+    QStringList primaryRoutes;    // "PrimaryRoutes": the networks it forwards to now, e.g. "192.168.1.0/24"
+    QStringList allowedIps;       // "AllowedIPs": every address or network that goes through it
+    std::optional<bool> active;   // "Active": this Mac exchanged packets with it a moment ago
+    QString curAddr;       // "CurAddr": the address of a direct path in use
+    QString relay;         // "Relay": its home relay region. Always filled, so not a sign of a relayed path
+    QString peerRelay;     // "PeerRelay": the address of the peer relay in use
+    std::optional<qint64> userId;  // "UserID": its owner; devices with tags share one special owner
+    QStringList tags;      // "Tags", e.g. "tag:server"
+
+    std::optional<bool> onlineState() const { return onlineUnknown ? std::nullopt : std::make_optional(online); }
 
     // The name to show: the first label of the DNS name, or the host name.
     QString displayName() const;
@@ -39,6 +57,7 @@ struct TailscaleStatus {
     QString error;           // why it is unavailable
     QString backendState;    // "Running", "Stopped", "NeedsLogin", ...
     std::vector<TailscalePeer> peers;
+    std::optional<TailscalePeer> self;  // this Mac; never among the peers
 
     bool running() const { return available && backendState == QLatin1String("Running"); }
 };
@@ -54,7 +73,8 @@ TailscaleStatus parseTailscaleStatus(const QByteArray& json);
 const TailscalePeer* findTailscalePeer(const TailscaleStatus& status, const QString& host);
 
 // "Tailscale is connected; it shows living-room-pc online", "... offline,
-// last seen 3 h ago", "... <host> is not one of its devices", or for a state
+// last seen 3 h ago", "... knows living-room-pc but does not say whether it is
+// online", "... <host> is not one of its devices", or for a state
 // other than Running "Tailscale is not connected on this Mac (state: Stopped)".
 // Empty when the status is unavailable.
 QString describeTailscale(const TailscaleStatus& status, const QString& host,
@@ -88,17 +108,10 @@ public:
     static constexpr int kDefaultLimitMs = 3000;
 
     explicit ProcessTailscaleReader(QObject* parent = nullptr, int limitMs = kDefaultLimitMs);
-    ~ProcessTailscaleReader() override;
     void start() override;
 
 private:
-    void finish(TailscaleStatus status);
-
-    int limitMs_;
-    QProcess* process_ = nullptr;
-    QTimer* limit_ = nullptr;
-    bool started_ = false;
-    bool done_ = false;
+    TailscaleTool* tool_ = nullptr;
 };
 
 // May return nullptr, which means "do not ask Tailscale at all".

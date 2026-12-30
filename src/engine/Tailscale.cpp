@@ -4,11 +4,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QProcess>
 #include <QRegularExpression>
-#include <QTimer>
 #include <algorithm>
 #include <utility>
+
+#include "TailscaleTool.h"
 
 namespace wakedeck {
 namespace {
@@ -26,7 +26,7 @@ QString firstLabel(const QString& name) {
 // Tailscale writes RFC 3339 times with up to nine fraction digits; Qt's ISO
 // parser is given the time without the fraction. The zero time (year 1) means
 // "never" and is returned as invalid, like anything unparsable.
-QDateTime parseLastSeen(const QString& text) {
+QDateTime parseTime(const QString& text) {
     static const QRegularExpression pattern(
         QStringLiteral("^(\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d)(\\.\\d+)?(Z|[+-]\\d\\d:\\d\\d)$"));
     const QRegularExpressionMatch match = pattern.match(text.trimmed());
@@ -34,6 +34,43 @@ QDateTime parseLastSeen(const QString& text) {
     const QDateTime at = QDateTime::fromString(match.captured(1) + match.captured(3), Qt::ISODate);
     if (!at.isValid() || at.date().year() <= 1) return {};
     return at;
+}
+
+QStringList textList(const QJsonValue& value) {
+    QStringList out;
+    for (const QJsonValue& item : value.toArray()) {
+        if (item.isString()) out << item.toString().trimmed();
+    }
+    return out;
+}
+
+std::optional<bool> yesOrNo(const QJsonValue& value) {
+    return value.isBool() ? std::make_optional(value.toBool()) : std::nullopt;
+}
+
+TailscalePeer parsePeer(const QJsonObject& entry) {
+    const auto text = [&entry](const char* key) { return entry.value(QLatin1String(key)).toString().trimmed(); };
+    TailscalePeer peer;
+    peer.hostName = entry.value(QLatin1String("HostName")).toString();
+    peer.dnsName = entry.value(QLatin1String("DNSName")).toString();
+    peer.addresses = textList(entry.value(QLatin1String("TailscaleIPs")));
+    const std::optional<bool> online = yesOrNo(entry.value(QLatin1String("Online")));
+    peer.online = online.value_or(false);
+    peer.onlineUnknown = !online.has_value();
+    peer.lastSeen = parseTime(text("LastSeen"));
+    peer.os = text("OS");
+    peer.keyExpiry = parseTime(text("KeyExpiry"));
+    peer.expired = yesOrNo(entry.value(QLatin1String("Expired")));
+    peer.primaryRoutes = textList(entry.value(QLatin1String("PrimaryRoutes")));
+    peer.allowedIps = textList(entry.value(QLatin1String("AllowedIPs")));
+    peer.active = yesOrNo(entry.value(QLatin1String("Active")));
+    peer.curAddr = text("CurAddr");
+    peer.relay = text("Relay");
+    peer.peerRelay = text("PeerRelay");
+    const qint64 userId = entry.value(QLatin1String("UserID")).toInteger(0);
+    if (userId != 0) peer.userId = userId;
+    peer.tags = textList(entry.value(QLatin1String("Tags")));
+    return peer;
 }
 
 TailscaleStatus unavailable(const QString& why) {
@@ -78,19 +115,12 @@ TailscaleStatus parseTailscaleStatus(const QByteArray& json) {
     TailscaleStatus status;
     status.available = true;
     status.backendState = state.toString().trimmed();
+    const QJsonValue self = root.value(QLatin1String("Self"));
+    if (self.isObject()) status.self = parsePeer(self.toObject());
     const QJsonObject peers = root.value(QLatin1String("Peer")).toObject();
     for (auto it = peers.begin(); it != peers.end(); ++it) {
         if (!it.value().isObject()) continue;
-        const QJsonObject entry = it.value().toObject();
-        TailscalePeer peer;
-        peer.hostName = entry.value(QLatin1String("HostName")).toString();
-        peer.dnsName = entry.value(QLatin1String("DNSName")).toString();
-        for (const QJsonValue& address : entry.value(QLatin1String("TailscaleIPs")).toArray()) {
-            if (address.isString()) peer.addresses << address.toString().trimmed();
-        }
-        peer.online = entry.value(QLatin1String("Online")).toBool(false);
-        peer.lastSeen = parseLastSeen(entry.value(QLatin1String("LastSeen")).toString());
-        status.peers.push_back(std::move(peer));
+        status.peers.push_back(parsePeer(it.value().toObject()));
     }
     return status;
 }
@@ -128,6 +158,9 @@ QString describeTailscale(const TailscaleStatus& status, const QString& host, co
     }
     const TailscalePeer* peer = findTailscalePeer(status, host);
     if (!peer) return QStringLiteral("Tailscale is connected; %1 is not one of its devices").arg(host.trimmed());
+    if (peer->onlineUnknown) {
+        return QStringLiteral("Tailscale is connected; it knows %1 but does not say whether it is online").arg(peer->displayName());
+    }
     if (peer->online) return QStringLiteral("Tailscale is connected; it shows %1 online").arg(peer->displayName());
     if (peer->lastSeen.isValid()) {
         return QStringLiteral("Tailscale is connected; it shows %1 offline, last seen %2")
@@ -151,62 +184,22 @@ QString findTailscaleCli() {
     return {};
 }
 
-ProcessTailscaleReader::ProcessTailscaleReader(QObject* parent, int limitMs) : TailscaleReader(parent), limitMs_(limitMs) {}
-
-ProcessTailscaleReader::~ProcessTailscaleReader() {
-    if (process_ && process_->state() != QProcess::NotRunning) {
-        process_->disconnect(this);
-        process_->kill();
-        process_->waitForFinished(1000);
-    }
+ProcessTailscaleReader::ProcessTailscaleReader(QObject* parent, int limitMs)
+    : TailscaleReader(parent), tool_(new TailscaleTool(limitMs, this)) {
+    connect(tool_, &TailscaleTool::finished, this, [this](const TailscaleToolOutput& output) {
+        if (output.end == TailscaleToolOutput::End::NotFound || output.end == TailscaleToolOutput::End::NotStarted ||
+            output.end == TailscaleToolOutput::End::TimeLimit) {
+            emit finished(unavailable(output.error));
+            return;
+        }
+        TailscaleStatus status = parseTailscaleStatus(output.standardOutput);
+        if (!status.available && !output.error.isEmpty()) status.error = output.error;
+        emit finished(status);
+    });
 }
 
 void ProcessTailscaleReader::start() {
-    if (started_) return;
-    started_ = true;
-    const QString tool = findTailscaleCli();
-    if (tool.isEmpty()) {
-        QTimer::singleShot(0, this, [this] { finish(unavailable(QStringLiteral("Tailscale's command-line tool was not found"))); });
-        return;
-    }
-    process_ = new QProcess(this);
-    process_->setProgram(tool);
-    process_->setArguments({QStringLiteral("status"), QStringLiteral("--json")});
-    process_->setStandardInputFile(QProcess::nullDevice());
-    connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        // Queued: QProcess may report this from inside start().
-        if (error != QProcess::FailedToStart) return;
-        QTimer::singleShot(0, this, [this] { finish(unavailable(QStringLiteral("Tailscale's command-line tool could not be started"))); });
-    });
-    connect(process_, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-        TailscaleStatus status = parseTailscaleStatus(process_->readAllStandardOutput());
-        if (!status.available) {
-            if (exitStatus != QProcess::NormalExit) {
-                status.error = QStringLiteral("Tailscale's command-line tool crashed");
-            } else if (exitCode != 0) {
-                status.error = QStringLiteral("Tailscale's command-line tool exited with code %1").arg(exitCode);
-            }
-        }
-        finish(std::move(status));
-    });
-    limit_ = new QTimer(this);
-    limit_->setSingleShot(true);
-    connect(limit_, &QTimer::timeout, this, [this] {
-        finish(unavailable(QStringLiteral("Tailscale's command-line tool did not answer within %1 ms").arg(limitMs_)));
-    });
-    limit_->start(limitMs_);
-    process_->start();
-}
-
-void ProcessTailscaleReader::finish(TailscaleStatus status) {
-    if (done_) return;
-    done_ = true;
-    if (limit_) limit_->stop();
-    if (process_ && process_->state() != QProcess::NotRunning) {
-        process_->disconnect(this);
-        process_->kill();  // the destructor waits for it
-    }
-    emit finished(status);
+    tool_->start({QStringLiteral("status"), QStringLiteral("--json")});
 }
 
 TailscaleReader* makeTailscaleReader(QObject* parent) {

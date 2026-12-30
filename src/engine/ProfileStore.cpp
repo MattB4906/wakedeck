@@ -8,11 +8,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QSaveFile>
 #include <QStandardPaths>
 #include <QStringList>
 #include <cmath>
 #include <utility>
+
+#include "ProgramApprovals.h"
+#include "SafeFile.h"
 
 namespace wakedeck {
 namespace {
@@ -28,23 +30,44 @@ QString unusedPath(const QString& base) {
     return candidate;
 }
 
-bool writeJsonAtomically(const QString& path, const QJsonDocument& document, QString* error) {
-    const QFileInfo info(path);
-    if (!QDir().mkpath(info.absolutePath())) {
-        if (error) *error = QStringLiteral("cannot create the folder %1").arg(info.absolutePath());
-        return false;
+QByteArray fileText(const QJsonObject& json) {
+    return QJsonDocument(json).toJson(QJsonDocument::Indented);
+}
+
+// The version of a store this WakeDeck can read; one without a version is from
+// before there was one.
+int storedVersion(const QJsonObject& root) {
+    return root.value(QLatin1String("schemaVersion")).toInt(1);
+}
+
+// The profiles in a store that can be read; `skipped` names the others.
+std::vector<Profile> readProfiles(const QJsonObject& root, QStringList* skipped) {
+    std::vector<Profile> profiles;
+    for (const QJsonValue& entry : root.value(QLatin1String("profiles")).toArray()) {
+        if (!entry.isObject()) {
+            *skipped << QStringLiteral("an entry that is not an object");
+            continue;
+        }
+        QString reason;
+        auto profile = profileFromJson(entry.toObject(), &reason);
+        if (!profile) {
+            *skipped << QStringLiteral("\"%1\" (%2)")
+                            .arg(entry.toObject().value(QLatin1String("name")).toString(QStringLiteral("unnamed")), reason);
+            continue;
+        }
+        profiles.push_back(std::move(*profile));
     }
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (error) *error = QStringLiteral("cannot write %1: %2").arg(path, file.errorString());
-        return false;
-    }
-    file.write(document.toJson(QJsonDocument::Indented));
-    if (!file.commit()) {
-        if (error) *error = QStringLiteral("cannot finish writing %1: %2").arg(path, file.errorString());
-        return false;
-    }
-    return true;
+    return profiles;
+}
+
+// Creates the file; one that is already there is never touched.
+bool writeNewFile(const QString& path, const QByteArray& content) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return false;
+    const bool complete = file.write(content) == content.size() && file.flush();
+    file.close();
+    if (!complete) file.remove();
+    return complete;
 }
 
 }  // namespace
@@ -56,20 +79,39 @@ QString ProfileStore::defaultPath() {
 
 ProfileStore::ProfileStore(QString path) : path_(std::move(path)) {}
 
+ProfileStore::DiskState ProfileStore::stateOf(const QByteArray& content) {
+    return DiskState{DiskState::Kind::Content, QCryptographicHash::hash(content, QCryptographicHash::Sha256)};
+}
+
+ProfileStore::DiskState ProfileStore::readDisk(QByteArray* content, QString* error) const {
+    if (!QFile::exists(path_)) return DiskState{DiskState::Kind::Missing, {}};
+    QFile file(path_);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) *error = file.errorString();
+        return DiskState{DiskState::Kind::Unreadable, {}};
+    }
+    const QByteArray data = file.readAll();
+    if (content) *content = data;
+    return stateOf(data);
+}
+
+bool ProfileStore::changedOnDisk() const {
+    return seen_.kind != DiskState::Kind::Unknown && !(readDisk(nullptr, nullptr) == seen_);
+}
+
 ProfileStore::LoadResult ProfileStore::load() const {
     LoadResult result;
-    if (!QFile::exists(path_)) {
+    QByteArray data;
+    QString readError;
+    seen_ = readDisk(&data, &readError);
+    if (seen_.kind == DiskState::Kind::Missing) {
         result.ok = true;  // nothing saved yet
         return result;
     }
-
-    QFile file(path_);
-    if (!file.open(QIODevice::ReadOnly)) {
-        result.error = QStringLiteral("cannot read %1: %2").arg(path_, file.errorString());
+    if (seen_.kind == DiskState::Kind::Unreadable) {
+        result.error = QStringLiteral("cannot read %1: %2").arg(path_, readError);
         return result;
     }
-    const QByteArray data = file.readAll();
-    file.close();
     QJsonParseError parseError;
     const QJsonDocument document = QJsonDocument::fromJson(data, &parseError);
 
@@ -85,6 +127,7 @@ ProfileStore::LoadResult ProfileStore::load() const {
         if (!versionValue.isUndefined() && (!versionValue.isDouble() || version != std::floor(version) || version < 1)) {
             corruptReason = QStringLiteral("has an invalid schemaVersion");
         } else if (version > Profile::kSchemaVersion) {
+            result.schemaVersion = static_cast<int>(version);
             result.error = QStringLiteral("%1 was written by a newer WakeDeck (schema %2). Update WakeDeck; "
                                           "the file was left untouched.")
                                .arg(path_)
@@ -109,27 +152,16 @@ ProfileStore::LoadResult ProfileStore::load() const {
             result.error = QStringLiteral("%1 %2 and could not be moved aside").arg(path_, corruptReason);
             return result;
         }
+        seen_ = DiskState{DiskState::Kind::Missing, {}};
         result.ok = true;
         result.warning = QStringLiteral("%1 %2. It was moved to %3; starting with no profiles.")
                              .arg(path_, corruptReason, aside);
         return result;
     }
 
+    result.schemaVersion = storedVersion(document.object());
     QStringList skipped;
-    for (const QJsonValue& entry : document.object().value(QLatin1String("profiles")).toArray()) {
-        if (!entry.isObject()) {
-            skipped << QStringLiteral("an entry that is not an object");
-            continue;
-        }
-        QString reason;
-        auto profile = profileFromJson(entry.toObject(), &reason);
-        if (!profile) {
-            skipped << QStringLiteral("\"%1\" (%2)")
-                           .arg(entry.toObject().value(QLatin1String("name")).toString(QStringLiteral("unnamed")), reason);
-            continue;
-        }
-        result.profiles.push_back(std::move(*profile));
-    }
+    result.profiles = readProfiles(document.object(), &skipped);
     if (!skipped.isEmpty()) {
         // One copy per distinct content, named by a hash of it, so repeated reads
         // of the same file do not pile up copies.
@@ -149,72 +181,76 @@ ProfileStore::LoadResult ProfileStore::load() const {
     return result;
 }
 
-QString ProfileStore::v1BackupPath() const {
+QString ProfileStore::backupPath(int version) const {
     const QFileInfo info(path_);
-    return info.dir().filePath(info.completeBaseName() + QStringLiteral(".v1-backup.json"));
+    return info.dir().filePath(info.completeBaseName() + QStringLiteral(".v%1-backup.json").arg(version));
 }
 
-bool ProfileStore::save(const std::vector<Profile>& profiles, QString* error) const {
-    if (QFile::exists(path_)) {
-        // Never replace a file that load() refuses and leaves in place: one this
-        // version cannot read at all, one written by a newer WakeDeck, or a
-        // single exported profile. (A file that is not JSON is moved aside by
-        // load() and is not here any more.)
-        QFile current(path_);
-        if (!current.open(QIODevice::ReadOnly)) {
-            if (error) *error = QStringLiteral("cannot read %1 (%2), so it was not replaced").arg(path_, current.errorString());
-            return false;
-        }
-        const QJsonDocument document = QJsonDocument::fromJson(current.readAll());
-        current.close();
+ProfileStore::SaveResult ProfileStore::save(const std::vector<Profile>& profiles, QString* error) const {
+    QString ignored;
+    QString* reason = error ? error : &ignored;
+    const SaveResult failed{SaveStatus::Failed};
+    // From reading what is there to replacing it, no other WakeDeck may write.
+    const WriteLock lock(path_);
+    if (!lock.acquired(reason)) return failed;
+
+    QByteArray current;
+    QString readError;
+    const DiskState disk = readDisk(&current, &readError);
+    if (disk.kind == DiskState::Kind::Unreadable) {
+        *reason = QStringLiteral("cannot read %1 (%2), so it was not replaced").arg(path_, readError);
+        return failed;
+    }
+    if (disk.kind == DiskState::Kind::Content) {
+        // Never replace a file that load() refuses and leaves in place: one written
+        // by a newer WakeDeck, or a single exported profile. (A file that is not
+        // JSON is moved aside by load() and is not here any more.)
+        const QJsonDocument document = QJsonDocument::fromJson(current);
         const QJsonObject root = document.object();
-        const QJsonValue version = root.value(QLatin1String("schemaVersion"));
-        if (document.isObject() && version.isDouble() && version.toDouble() > Profile::kSchemaVersion) {
-            if (error) {
-                *error = QStringLiteral("%1 was written by a newer WakeDeck (schema %2); it was left untouched and nothing "
-                                        "was saved")
-                             .arg(path_)
-                             .arg(version.toDouble());
-            }
-            return false;
+        const double version = root.value(QLatin1String("schemaVersion")).toDouble();
+        const bool isStore = root.value(QLatin1String("profiles")).isArray();
+        if (version > Profile::kSchemaVersion) {
+            *reason = QStringLiteral("%1 was written by a newer WakeDeck (schema %2); it was left untouched and nothing was saved")
+                          .arg(path_)
+                          .arg(version);
+            return failed;
         }
-        if (document.isObject() && !root.value(QLatin1String("profiles")).isArray() &&
-            root.contains(QLatin1String("name")) && root.contains(QLatin1String("check"))) {
-            if (error) {
-                *error = QStringLiteral("%1 is a single profile file, not a profiles store; it was left untouched and "
-                                        "nothing was saved")
-                             .arg(path_);
-            }
-            return false;
+        if (!isStore && root.contains(QLatin1String("name")) && root.contains(QLatin1String("check"))) {
+            *reason = QStringLiteral("%1 is a single profile file, not a profiles store; it was left untouched and nothing was saved")
+                          .arg(path_);
+            return failed;
         }
-    }
-    if (QFile::exists(path_) && !QFile::exists(v1BackupPath())) {
-        // Is the file about to be replaced a version 1 store (or one from before
-        // the schema version existed)? Then keep it for WakeDeck 1.0 and 1.1.
-        QFile current(path_);
-        if (current.open(QIODevice::ReadOnly)) {
-            const QJsonDocument document = QJsonDocument::fromJson(current.readAll());
-            current.close();
-            const QJsonObject root = document.object();
-            const QJsonValue version = root.value(QLatin1String("schemaVersion"));
-            const bool isStore = document.isObject() && root.value(QLatin1String("profiles")).isArray();
-            const bool older = version.isUndefined() || (version.isDouble() && version.toDouble() < 2);
-            if (isStore && older && !QFile::copy(path_, v1BackupPath())) {
-                if (error) {
-                    *error = QStringLiteral("cannot keep a copy of the version 1 file %1 as %2, which WakeDeck 1.1 "
-                                            "and earlier need; nothing was saved")
-                                 .arg(path_, v1BackupPath());
-                }
-                return false;
+        if (seen_.kind != DiskState::Kind::Unknown && !(disk == seen_)) {
+            *reason = QStringLiteral("%1 was changed by another program in the meantime, so nothing was saved. "
+                                     "Look at the saved computers again and repeat the change")
+                          .arg(path_);
+            return SaveResult{SaveStatus::SaveConflict};
+        }
+        const int older = storedVersion(root);
+        if (isStore && older < Profile::kSchemaVersion) {
+            const QString backup = backupPath(older < 2 ? 1 : older);
+            if (!QFile::exists(backup) && !writeNewFile(backup, current)) {
+                *reason = QStringLiteral("cannot keep a copy of the version %1 file %2 as %3, which older versions of "
+                                         "WakeDeck need; nothing was saved")
+                              .arg(QString::number(older), path_, backup);
+                return failed;
             }
+            // Afterwards the file no longer shows that these programs ran before
+            // approvals existed. Failing here only means being asked once.
+            QStringList skipped;
+            ProgramApprovals(ProgramApprovals::pathBeside(path_)).approveExisting(older, readProfiles(root, &skipped));
         }
     }
+
     QJsonArray array;
     for (const Profile& profile : profiles) array.append(toJson(profile));
     QJsonObject root;
     root[QStringLiteral("schemaVersion")] = Profile::kSchemaVersion;
     root[QStringLiteral("profiles")] = array;
-    return writeJsonAtomically(path_, QJsonDocument(root), error);
+    const QByteArray content = fileText(root);
+    if (!writeFileAtomically(path_, content, reason)) return failed;
+    seen_ = stateOf(content);
+    return SaveResult{SaveStatus::Saved};
 }
 
 std::optional<Profile> ProfileStore::readProfileFile(const QString& path, QString* error) {
@@ -245,7 +281,7 @@ std::optional<Profile> ProfileStore::readProfileFile(const QString& path, QStrin
 }
 
 bool ProfileStore::writeProfileFile(const Profile& profile, const QString& path, QString* error) {
-    return writeJsonAtomically(path, QJsonDocument(toJson(profile)), error);
+    return writeFileAtomically(path, fileText(toJson(profile)), error);
 }
 
 }  // namespace wakedeck

@@ -7,25 +7,29 @@
 #include <set>
 
 #include "Flags.h"
+#include "SavedComputer.h"
+#include "PlayFlags.h"
 #include "SessionFlags.h"
 #include "engine/ClientLauncher.h"
-#include "engine/ProfileStore.h"
+#include "engine/ProgramGuard.h"
 
 namespace wakedeck::cli {
 
 void printLaunchUsage(std::ostream& out) {
     out << "Usage:\n"
-           "  wakedeck-cli launch --profile <name> [--store <file>] [--dry-run]\n"
+           "  wakedeck-cli launch --profile <name> [--store <file>] [--app <name>] [--quality <name>] [--dry-run]\n"
            "  wakedeck-cli launch --host <host> --client moonlight|custom [--client-path <path>]\n"
            "                      [--launch open|stream] [--app <name>] [--client-args \"<arguments>\"] [--dry-run]\n"
            "\n"
            "Opens the client exactly as Wake & Connect does once the service is ready, without checking\n"
            "or waking anything. --dry-run only shows what would be started and where the client was\n"
-           "looked for. --client-args is split on spaces and {host} is replaced by the host; an argument\n"
-           "that itself contains a space can only be written in a profile file. Client paths must be\n"
-           "absolute.\n"
+           "looked for. In --client-args {host} is replaced by the host; put quotes around an argument\n"
+           "that contains spaces. Client paths must be absolute.\n"
            "\n"
-           "Exit codes: 0 launched (or would be), 1 usage error, 2 client not found or not started.\n";
+        << kPlayUsage <<
+           "\n"
+           "Exit codes: 0 launched (or would be), 1 usage error, 2 client not found or not started,\n"
+           "            7 the profile runs a program that is not approved (see `profile approve`).\n";
 }
 
 int runLaunch(int argc, char** argv, const std::vector<std::string>& args) {
@@ -44,25 +48,23 @@ int runLaunch(int argc, char** argv, const std::vector<std::string>& args) {
     std::string error;
     ClientConfig client;
     QString host;
+    LauncherFactory makeLauncher;
     if (flags.has("--profile")) {
-        if (flags.has("--host") || hasClientFlags(flags)) {
-            return usageError("with --profile the host and the client come from the profile", printLaunchUsage);
+        if (flags.has("--host") || hasClientFlagsBesidesPlay(flags)) {
+            return usageError("with --profile the host and the client come from the profile; only --app and --quality may be given", printLaunchUsage);
         }
-        const ProfileStore store(flags.has("--store") ? QString::fromStdString(flags.valueOr("--store", ""))
-                                                      : ProfileStore::defaultPath());
-        const ProfileStore::LoadResult loaded = store.load();
-        if (!loaded.ok) {
-            std::cerr << "error: " << loaded.error.toStdString() << "\n";
-            return 2;
+        const auto computer = loadSavedComputer(flags);
+        if (!computer) return 2;
+        // --dry-run starts nothing, and showing the program is just what it is for.
+        if (!flags.has("--dry-run") && !approvedOrExplain(*computer, ProgramNeed::Open)) return kExitNotApproved;
+        const Profile* profile = &computer->profile;
+        Profile chosen = *profile;
+        if (!applyPlayFlags(flags, chosen, error)) {
+            std::cerr << "error: " << error << "\n";
+            return 1;
         }
-        if (!loaded.warning.isEmpty()) std::cerr << "warning: " << loaded.warning.toStdString() << "\n";
-        const QString name = QString::fromStdString(flags.valueOr("--profile", "")).trimmed();
-        const Profile* profile = findProfile(loaded.profiles, name);
-        if (!profile) {
-            std::cerr << "error: profile \"" << name.toStdString() << "\" not found in " << store.path().toStdString() << "\n";
-            return 2;
-        }
-        client = profile->client;
+        client = chosen.client;
+        makeLauncher = guardedFactories(chosen, computer->approvals).launcher;
         host = profile->check.host;
         std::cout << "Profile: " << profile->name.toStdString() << std::endl;
     } else {
@@ -73,6 +75,7 @@ int runLaunch(int argc, char** argv, const std::vector<std::string>& args) {
         const auto parsed = clientConfigFromFlags(flags, error);
         if (!parsed) return usageError(error, printLaunchUsage);
         client = *parsed;
+        makeLauncher = makeLauncherFactory(client, host);  // typed here, so it needs no approval
     }
     if (client.preset == ClientConfig::Preset::None) return usageError("no client is configured; nothing to launch", printLaunchUsage);
 
@@ -93,14 +96,14 @@ int runLaunch(int argc, char** argv, const std::vector<std::string>& args) {
     if (flags.has("--dry-run")) return 0;
 
     QCoreApplication app(argc, argv);
-    ClientLauncher launcher(client, host);
+    Launcher* launcher = makeLauncher(&app);
     int exitCode = 2;
-    QObject::connect(&launcher, &Launcher::finished, &app, [&](bool ok, const QString& summary) {
+    QObject::connect(launcher, &Launcher::finished, &app, [&](bool ok, const QString& summary) {
         std::cout << summary.toStdString() << std::endl;
         exitCode = ok ? 0 : 2;
         app.quit();
     });
-    QTimer::singleShot(0, &app, [&launcher] { launcher.start(); });
+    QTimer::singleShot(0, &app, [launcher] { launcher->start(); });
     app.exec();
     return exitCode;
 }

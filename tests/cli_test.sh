@@ -117,7 +117,7 @@ contains "profile help names link" "link" -- profile --help
 contains "check help names --profile" "--profile" -- check --help
 contains "check help names --all" "--all" -- check --help
 
-contains "version string" "wakedeck-cli 1.4.1" -- --version
+contains "version string" "wakedeck-cli 2.0.0" -- --version
 contains "help lists check" "check" -- --help
 contains "help lists connect" "connect" -- --help
 contains "help lists profile" "profile" -- --help
@@ -206,6 +206,17 @@ expect 2 "connect from the profile times out on loopback" -- connect --profile "
 contains "connect from the profile names it" "Profile: Test PC" -- connect --profile "test pc" --store "$STORE" --poll-s 1 --timeout-s 1
 contains "connect from the profile sends the wake" "Wake request sent: 4 packets to 127.0.0.1" -- \
     connect --profile "Test PC" --store "$STORE" --poll-s 1 --timeout-s 1
+# ready (2.0): it only looks. Nothing listens on the port, so the connection is
+# refused: the wake test then ends before it sends anything.
+expect 0 "ready --help" -- ready --help
+expect 1 "ready without a profile" -- ready --store "$STORE"
+expect 1 "ready with an unknown option" -- ready --profile "Test PC" --store "$STORE" --fix
+expect 2 "ready with an unknown profile" -- ready --profile "Nobody" --store "$STORE"
+expect 2 "ready with something to look at" -- ready --profile "test pc" --store "$STORE"
+contains "ready names the profile" "Profile: Test PC" -- ready --profile "test pc" --store "$STORE"
+contains "a backup is optional" "OK       Second way to wake it: One route is set up. A backup is optional." -- ready --profile "Test PC" --store "$STORE"
+contains "ready sums up" "things need attention" -- ready --profile "Test PC" --store "$STORE"
+contains "the wake test wants the PC asleep" "it must be asleep first" -- ready --profile "Test PC" --store "$STORE" --wake-test
 expect 1 "launch with profile and client flag" -- launch --profile "Test PC" --store "$STORE" --client custom --client-path /usr/bin/true
 expect 2 "launch with an unknown profile" -- launch --profile "Nobody" --store "$STORE" --dry-run
 expect 1 "connect with --profile and a client flag" -- connect --profile "Test PC" --store "$STORE" --client moonlight
@@ -217,7 +228,7 @@ expect 0 "profile add on every local network" -- profile add --store "$STORE" --
 contains "profile show stores the mode" "\"destinationMode\": \"localNetworks\"" -- profile show "Local PC" --store "$STORE"
 contains "profile show stores an empty destination" "\"destination\": \"\"" -- profile show "Local PC" --store "$STORE"
 contains "profile show stores the resend" "\"resendSeconds\": 30" -- profile show "Local PC" --store "$STORE"
-contains "profile show writes version 2" "\"schemaVersion\": 2" -- profile show "Local PC" --store "$STORE"
+contains "profile show writes version 3" "\"schemaVersion\": 3" -- profile show "Local PC" --store "$STORE"
 contains "profile list describes every network" "10 packets to every local network of this Mac (ports 9 x5, 7 x5), again every 30 s" -- \
     profile list --store "$STORE"
 expect 0 "profile add with --resend-s 0" -- profile add --store "$STORE" --name "Once PC" --check-host 127.0.0.1 \
@@ -369,14 +380,218 @@ if ! cmp -s "$V1DIR/original.json" "$V1DIR/profiles.v1-backup.json"; then failed
 expect 0 "second save" -- profile remove "New PC" --store "$V1STORE"
 total=$((total + 1))
 if ! cmp -s "$V1DIR/original.json" "$V1DIR/profiles.v1-backup.json"; then failed=$((failed + 1)); echo "FAILED: version 1 backup was overwritten"; fi
-contains "the store is version 2 now" "\"schemaVersion\": 2" -- profile show "Old PC" --store "$V1STORE"
-printf '%s' '{"schemaVersion": 3, "profiles": []}' > "$V1DIR/future.json"
+contains "the store is version 3 now" "\"schemaVersion\": 3" -- profile show "Old PC" --store "$V1STORE"
+printf '%s' '{"schemaVersion": 4, "profiles": []}' > "$V1DIR/future.json"
 cp "$V1DIR/future.json" "$V1DIR/future-original.json"
-expect 2 "a version 3 store is refused" -- profile list --store "$V1DIR/future.json"
-expect 2 "a version 3 store is not replaced" -- profile add --store "$V1DIR/future.json" --name "X" --check-host 127.0.0.1
+expect 2 "a version 4 store is refused" -- profile list --store "$V1DIR/future.json"
+expect 2 "a version 4 store is not replaced" -- profile add --store "$V1DIR/future.json" --name "X" --check-host 127.0.0.1
 total=$((total + 1))
-if ! cmp -s "$V1DIR/future.json" "$V1DIR/future-original.json"; then failed=$((failed + 1)); echo "FAILED: a version 3 store was modified"; fi
+if ! cmp -s "$V1DIR/future.json" "$V1DIR/future-original.json"; then failed=$((failed + 1)); echo "FAILED: a version 4 store was modified"; fi
 rm -rf "$V1DIR"
+
+# Version 3 (2.0): wake commands, a backup, qualities, and programs that need approval.
+# lacks <description> <text that must not appear> -- <arguments...>
+lacks() {
+    what=$1
+    needle=$2
+    shift 3
+    out=$("$CLI" "$@" 2>&1)
+    total=$((total + 1))
+    case "$out" in
+        *"$needle"*) failed=$((failed + 1)); echo "FAILED: $what: output contains '$needle'" ;;
+    esac
+}
+V3DIR=$(mktemp -d)
+V3STORE="$V3DIR/profiles.json"
+expect 0 "profile add with everything new" -- profile add --store "$V3STORE" --name "New PC" --check-host 127.0.0.1 \
+    --mac "$MAC" --to 127.0.0.1 --home-device apple-tv --backup-command /usr/bin/true --backup-args "pi@example.net 'wake pc'" \
+    --backup-timeout-s 30 --client moonlight --launch stream --app Desktop --ssh-user player \
+    --qualities "Home=2560x1440,120fps,80000kbps,hdr=on;Away=1920x1080,60fps,codec=HEVC" --quality away
+contains "home device is stored" "\"homeDevice\": \"apple-tv\"" -- profile show "New PC" --store "$V3STORE"
+contains "backup is listed" "backup: command /usr/bin/true pi@example.net \"wake pc\" (up to 30 s)" -- profile list --store "$V3STORE"
+contains "picked quality is listed" "quality \"Away\" (picked): 1920x1080, 60 fps, codec HEVC" -- profile list --store "$V3STORE"
+expect 0 "profile add with a wake command" -- profile add --store "$V3STORE" --name "Command PC" --check-host 127.0.0.1 \
+    --wake-command /usr/bin/true --wake-args "a \"b c\"" --backup-local-networks --backup-mac "$MAC"
+contains "wake command is listed" "command /usr/bin/true a \"b c\" (up to 20 s), sent once" -- profile list --store "$V3STORE"
+expect 0 "client arguments may contain spaces" -- profile add --store "$V3STORE" --name "Args PC" --check-host 127.0.0.1 \
+    --client custom --client-path /bin/echo --client-args "-n \"two words\""
+contains "client argument with a space is one argument" "\"two words\"" -- profile show "Args PC" --store "$V3STORE"
+bad() {
+    what=$1
+    shift
+    expect 1 "$what" -- profile add --store "$V3STORE" --name Bad --check-host 127.0.0.1 "$@"
+}
+bad "wake command with a relative path" --wake-command wake.sh
+bad "wake command with --to" --wake-command /usr/bin/true --mac "$MAC" --to 127.0.0.1
+bad "wake arguments without a command" --wake-args x
+bad "wake command time limit" --wake-command /usr/bin/true --wake-timeout-s 121
+bad "wake arguments with an open quote" --wake-command /usr/bin/true --wake-args "a 'b"
+bad "two backups" --mac "$MAC" --to 127.0.0.1 --backup-to 127.0.0.1 --backup-command /usr/bin/true
+bad "backup without a main route" --backup-command /usr/bin/true
+bad "packet backup without any MAC" --wake-command /usr/bin/true --backup-to 127.0.0.1
+bad "home device without a wake" --home-device apple-tv
+bad "qualities without stream mode" --client moonlight --qualities "A=60fps"
+bad "unknown quality setting" --client moonlight --launch stream --app D --qualities "A=60hz"
+bad "unknown picked quality" --client moonlight --launch stream --app D --qualities "A=60fps" --quality B
+bad "ssh user that looks like an option" --ssh-user "-x"
+
+printf '%s' '{"schemaVersion": 3, "name": "Foreign PC", "check": {"host": "127.0.0.1"}, "client": {"preset": "custom", "path": "/bin/echo", "arguments": ["one", "two words"]}}' > "$V3DIR/foreign.json"
+contains "import says approval is needed" "opens the client: /bin/echo one \"two words\"" -- profile import "$V3DIR/foreign.json" --store "$V3STORE"
+contains "importing again still says so" "not approved yet" -- profile import "$V3DIR/foreign.json" --replace --store "$V3STORE"
+contains "approve shows the exact command" "opens the client: /bin/echo one \"two words\"" -- profile approve "foreign pc" --store "$V3STORE"
+lacks "an approved program is not asked about again" "not approved yet" -- profile import "$V3DIR/foreign.json" --replace --store "$V3STORE"
+expect 0 "export a typed program" -- profile export "Args PC" "$V3DIR/args.json" --store "$V3STORE"
+lacks "typed programs are approved" "not approved yet" -- profile import "$V3DIR/args.json" --replace --store "$V3STORE"
+expect 2 "approve an unknown profile" -- profile approve "Nobody" --store "$V3STORE"
+expect 1 "approve without a name" -- profile approve --store "$V3STORE"
+expect 0 "import the example" -- profile import "$EXAMPLES/example-profile.json" --store "$V3STORE"
+contains "approve with nothing to approve" "no program that needs approval" -- profile approve "Living Room PC (example)" --store "$V3STORE"
+
+# A program that is not approved never starts, whatever command would run it.
+printf '#!/bin/sh\n: > "$0.ran"\n' > "$V3DIR/mark"
+chmod +x "$V3DIR/mark"
+printf '{"schemaVersion": 3, "name": "Marked PC", "check": {"host": "127.0.0.1"}, "wake": {"method": "command", "program": "%s"}, "client": {"preset": "custom", "path": "%s"}}' \
+    "$V3DIR/mark" "$V3DIR/mark" > "$V3DIR/marked.json"
+expect 0 "import a profile with programs" -- profile import "$V3DIR/marked.json" --store "$V3STORE"
+for how in connect wake launch; do
+    expect 7 "$how refuses a program that is not approved" -- "$how" --profile "Marked PC" --store "$V3STORE"
+    contains "$how names the program" "$V3DIR/mark" -- "$how" --profile "Marked PC" --store "$V3STORE"
+done
+expect 7 "guided test refuses an unapproved program" -- ready --wake-test --profile "Marked PC" --store "$V3STORE"
+expect 0 "launch --dry-run only shows it" -- launch --profile "Marked PC" --store "$V3STORE" --dry-run
+expect 0 "wake --dry-run only shows it" -- wake --profile "Marked PC" --store "$V3STORE" --dry-run
+total=$((total + 1))
+if [ -e "$V3DIR/mark.ran" ]; then failed=$((failed + 1)); echo "FAILED: a program ran without approval"; fi
+expect 0 "approve it" -- profile approve "Marked PC" --store "$V3STORE"
+expect 0 "wake runs an approved command" -- wake --profile "Marked PC" --store "$V3STORE"
+total=$((total + 1))
+if [ ! -e "$V3DIR/mark.ran" ]; then failed=$((failed + 1)); echo "FAILED: an approved wake command did not run"; fi
+expect 0 "launch opens an approved client" -- launch --profile "Marked PC" --store "$V3STORE"
+
+# wake over routes: commands typed here, and packets to 127.0.0.1 only.
+expect 0 "wake by a command" -- wake --wake-command /usr/bin/true
+contains "wake by a command does not speak of packets" "This confirms the wake command finished, not that the PC is awake" -- \
+    wake --wake-command /usr/bin/true
+expect 3 "wake by a command that fails" -- wake --wake-command /usr/bin/false
+expect 0 "wake with a backup" -- wake --mac "$MAC" --to 127.0.0.1 --repeat 1 --interval-ms 0 --backup-command /usr/bin/true
+expect 3 "wake with a backup that fails" -- wake --mac "$MAC" --to 127.0.0.1 --repeat 1 --interval-ms 0 --backup-command /usr/bin/false
+contains "one failed route is only a partial failure" "partly sent" -- \
+    wake --mac "$MAC" --to 127.0.0.1 --repeat 1 --interval-ms 0 --backup-command /usr/bin/false
+contains "wake dry run names both routes" "Backup route  command /usr/bin/true" -- \
+    wake --mac "$MAC" --to "$TO" --backup-command /usr/bin/true --dry-run
+expect 1 "wake --profile with a wake flag" -- wake --profile "Marked PC" --store "$V3STORE" --mac "$MAC"
+expect 1 "wake --store without --profile" -- wake --store "$V3STORE" --wake-command /usr/bin/true
+expect 1 "wake with a backup only" -- wake --backup-command /usr/bin/true
+expect 1 "wake does not take --resend-s" -- wake --wake-command /usr/bin/true --resend-s 15
+expect 2 "wake an unknown profile" -- wake --profile "Nobody" --store "$V3STORE"
+contains "wake help names the routes" "--backup-command" -- wake --help
+# The home device is offline in this invented Tailscale status: said, and sent all the same.
+printf '#!/bin/sh\necho %s\n' "'{\"BackendState\": \"Running\", \"Peer\": {\"a\": {\"DNSName\": \"apple-tv.example-tailnet.ts.net.\", \"OS\": \"tvOS\", \"Online\": false}}}'" > "$V3DIR/tailscale"
+chmod +x "$V3DIR/tailscale"
+WAKEDECK_TAILSCALE_CLI="$V3DIR/tailscale"
+contains "wake says that the home device is offline" "apple-tv (Apple TV), your home device, offline" -- \
+    wake --wake-command /usr/bin/true --home-device apple-tv
+expect 0 "wake goes on without the home device" -- wake --wake-command /usr/bin/true --home-device apple-tv
+WAKEDECK_TAILSCALE_CLI=/nonexistent/wakedeck-test-tailscale
+
+# Interrupting connect or wake also ends the wake command, which has a process
+# group of its own. python3 starts them, because a shell's background jobs ignore Ctrl-C.
+if command -v python3 >/dev/null 2>&1; then
+    for how in connect wake; do
+        for signal in INT TERM; do
+            rm -f "$V3DIR/pid"
+            total=$((total + 1))
+            if ! python3 -I - "$CLI" "$how" "$signal" "$V3DIR/pid" <<'PY'
+import os, signal, subprocess, sys, time
+cli, how, name, pidfile = sys.argv[1:]
+args = [cli, how, "--wake-command", "/bin/sh", "--wake-args", "-c 'echo $$ > \"%s\"; exec sleep 30'" % pidfile]
+if how == "connect":
+    args += ["--check-host", "127.0.0.1", "--check-port", "1", "--check", "tcp"]
+number = getattr(signal, "SIG" + name)
+process = subprocess.Popen(args, stdout=subprocess.DEVNULL, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+end = time.time() + 10
+while time.time() < end and not (os.path.exists(pidfile) and open(pidfile).read().strip()):
+    time.sleep(0.05)
+command = int(open(pidfile).read())
+process.send_signal(number)
+code = process.wait(timeout=10)
+try:
+    os.kill(command, 0)
+    alive = True
+    os.kill(command, 9)
+except ProcessLookupError:
+    alive = False
+sys.exit(0 if code == 128 + number and not alive else "exit code %d, command still running: %s" % (code, alive))
+PY
+            then failed=$((failed + 1)); echo "FAILED: SIG$signal does not end $how in order"; fi
+        done
+    done
+fi
+rm -rf "$V3DIR"
+
+# What to stream this one time (2.0). "Moonlight" is /usr/bin/true here.
+PLAYDIR=$(mktemp -d)
+PLAYSTORE="$PLAYDIR/profiles.json"
+cat > "$PLAYDIR/moonlight.ini" <<'EOF'
+[hosts]
+1\hostname=Some Rig
+1\uuid=EXAMPLE-ID
+1\manualaddress=127.0.0.1
+1\apps\1\name=Desktop
+1\apps\1\id=101
+1\apps\2\name=Steam Big Picture
+1\apps\2\id=202
+1\apps\size=2
+size=1
+EOF
+WAKEDECK_MOONLIGHT_PLIST="$PLAYDIR/moonlight.ini"
+expect 0 "profile with qualities for one-run choices" -- profile add --store "$PLAYSTORE" --name "Play PC" --check-host 127.0.0.1 \
+    --client moonlight --client-path /usr/bin/true --launch stream --app Desktop \
+    --qualities "Home=2560x1440,120fps,80000kbps,hdr=on;Away=1920x1080,60fps,hdr=off,codec=HEVC" --quality Home
+contains "launch passes the picked quality" "stream 127.0.0.1 Desktop --resolution 2560x1440 --fps 120 --bitrate 80000 --hdr" -- \
+    launch --profile "Play PC" --store "$PLAYSTORE" --dry-run
+contains "launch with an app and a quality for one run" \
+    "stream 127.0.0.1 Steam Big Picture --resolution 1920x1080 --fps 60 --bitrate 20000 --no-hdr --video-codec HEVC" -- \
+    launch --profile "Play PC" --store "$PLAYSTORE" --app "steam big picture" --quality away --dry-run
+contains "the saved profile keeps its choice" "quality \"Home\" (picked)" -- profile list --store "$PLAYSTORE"
+expect 1 "launch with an unknown app" -- launch --profile "Play PC" --store "$PLAYSTORE" --app Notepad --dry-run
+contains "an unknown app lists the known ones" "Known apps: Desktop, Steam Big Picture." -- \
+    connect --profile "Play PC" --store "$PLAYSTORE" --app Notepad
+expect 1 "connect with an unknown app" -- connect --profile "Play PC" --store "$PLAYSTORE" --app Notepad
+expect 1 "connect with an unknown quality" -- connect --profile "Play PC" --store "$PLAYSTORE" --quality Best
+contains "an unknown quality lists the known ones" "Its qualities: Home, Away." -- \
+    connect --profile "Play PC" --store "$PLAYSTORE" --quality Best
+expect 1 "connect with an empty app" -- connect --profile "Play PC" --store "$PLAYSTORE" --app ""
+contains "link with an app and a quality" "wakedeck://connect/Play%20PC?app=Steam%20Big%20Picture&quality=Away" -- \
+    profile link "play pc" --app "steam big picture" --quality away --store "$PLAYSTORE"
+expect 2 "link with an unknown app" -- profile link "Play PC" --app Notepad --store "$PLAYSTORE"
+expect 1 "link to check with an app" -- profile link "Play PC" --action check --app Desktop --store "$PLAYSTORE"
+
+# A 1.x setup: reading leaves the store alone, its programs stay approved, and
+# the first change keeps the old file.
+OLDDIR=$(mktemp -d)
+OLDSTORE="$OLDDIR/profiles.json"
+FIXTURE="$(dirname "$0")/fixtures/profiles-v1.json"
+cp "$FIXTURE" "$OLDSTORE"
+printf '%s' '{"name": "Foreign PC", "check": {"host": "127.0.0.1"}, "client": {"preset": "custom", "path": "/bin/echo"}}' > "$OLDDIR/foreign.json"
+expect 0 "list a 1.x store" -- profile list --store "$OLDSTORE"
+total=$((total + 1))
+if ! cmp -s "$FIXTURE" "$OLDSTORE"; then failed=$((failed + 1)); echo "FAILED: listing changed a version 1 store"; fi
+contains "import into a 1.x store needs approval" "not approved yet" -- profile import "$OLDDIR/foreign.json" --store "$OLDSTORE"
+total=$((total + 1))
+if ! cmp -s "$FIXTURE" "$OLDDIR/profiles.v1-backup.json"; then failed=$((failed + 1)); echo "FAILED: the 1.x store was not kept"; fi
+expect 0 "export a program from before 2.0" -- profile export "Office PC" "$OLDDIR/office.json" --store "$OLDSTORE"
+lacks "programs from before 2.0 stay approved" "not approved yet" -- profile import "$OLDDIR/office.json" --replace --store "$OLDSTORE"
+rm -rf "$OLDDIR"
+# The first thing 2.0 does with a 1.x setup may be to run its client: no question asked.
+for version in 1 2; do
+    OLDDIR=$(mktemp -d)
+    printf '{"schemaVersion": %s, "profiles": [{"schemaVersion": %s, "name": "Old PC", "check": {"host": "127.0.0.1"}, "client": {"preset": "custom", "path": "/usr/bin/true"}}]}' \
+        "$version" "$version" > "$OLDDIR/profiles.json"
+    expect 0 "a client from a version $version setup starts without asking" -- launch --profile "Old PC" --store "$OLDDIR/profiles.json"
+    rm -rf "$OLDDIR"
+done
+
 contains "dry run plan line" "10 packets: port 9 x5, port 7 x5, 100 ms apart" -- wake --mac "$MAC" --to "$TO" --dry-run
 contains "dry run sends nothing" "nothing was sent" -- wake --mac "$MAC" --to "$TO" --dry-run
 contains "dry run hex dump" "FF FF FF FF FF FF 00 00 5E 00 53 2A 00 00 5E 00" -- wake --mac "$MAC" --to "$TO" --dry-run
@@ -453,6 +668,33 @@ while time.time() < end:
     expect 4 "connect fails with exit 4 when the client is missing" -- \
         connect --check-host 127.0.0.1 --check-port "$OPEN" --check tcp --client custom --client-path /nonexistent/wakedeck-client
 
+    # Sunshine's reply with another app open: connect says so and goes on (2.0).
+    SUNPORTFILE=$(mktemp)
+    python3 -I -c '
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = (b"<?xml version=\"1.0\"?><root status_code=\"200\"><hostname>PC</hostname><uniqueid>example-id</uniqueid>"
+                b"<currentgame>202</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>")
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.timeout = 1
+for _ in range(30): s.handle_request()
+' > "$SUNPORTFILE" &
+    SUNSHINE=$!
+    sleep 1
+    SUNPORT=$(cat "$SUNPORTFILE")
+    contains "connect names the app that is open and goes on" "\"Steam Big Picture\" is open on the PC; going on with \"Desktop\"" -- \
+        connect --check-host 127.0.0.1 --check-port "$SUNPORT" --client moonlight --client-path /usr/bin/true --launch stream --app Desktop
+    expect 0 "connect with another app open" -- \
+        connect --check-host 127.0.0.1 --check-port "$SUNPORT" --client moonlight --client-path /usr/bin/true --launch stream --app Desktop
+    lacks "the same app is not mentioned" "is open on the PC;" -- connect --check-host 127.0.0.1 --check-port "$SUNPORT" \
+        --client moonlight --client-path /usr/bin/true --launch stream --app "Steam Big Picture"
+    kill "$SUNSHINE" 2>/dev/null
+    rm -f "$SUNPORTFILE"
+
     # check --profile and check --all (1.3)
     CHDIR=$(mktemp -d)
     CHSTORE="$CHDIR/profiles.json"
@@ -528,13 +770,29 @@ while time.time() < end:
     esac
     total=$((total + 1))
     if [ "$(grep -c '"ms"' "$HDIR/history.json")" -ne 2 ]; then failed=$((failed + 1)); echo "FAILED: the second run was not recorded"; fi
+    total=$((total + 1))
+    if [ "$(grep -c '"readyAfterWake"' "$HDIR/runs.json")" -ne 2 ]; then failed=$((failed + 1)); echo "FAILED: runs.json beside the store does not hold both runs"; fi
+    # Without a wake configured the run only waits, succeeds, and does not say it was ready all along.
+    late_listener
+    out=$("$CLI" connect --check-host 127.0.0.1 --check-port "$LATE" --check tcp --poll-s 1 --timeout-s 20 2>&1)
+    rc=$?
+    kill "$LATE_PID" 2>/dev/null; wait "$LATE_PID" 2>/dev/null
+    total=$((total + 1))
+    case "$rc:$out" in
+        *"already ready"*) failed=$((failed + 1)); echo "FAILED: a run that waited says the service was already ready" ;;
+        0:*"Result: ready after waiting"*) ;;
+        *) failed=$((failed + 1)); echo "FAILED: connect without a wake to a late port: exit $rc"; echo "$out" | tail -3 ;;
+    esac
     expect 0 "profile remove takes the history along" -- profile remove "Late PC" --store "$HSTORE"
     total=$((total + 1))
     if grep -q '"late pc"' "$HDIR/history.json"; then failed=$((failed + 1)); echo "FAILED: the history kept a removed computer"; fi
+    total=$((total + 1))
+    if grep -q '"Late PC"' "$HDIR/runs.json"; then failed=$((failed + 1)); echo "FAILED: the recent runs kept a removed computer"; fi
     rm -rf "$HDIR"
 else
     echo "note: python3 not found; the loopback end-to-end cases were skipped"
 fi
 
+rm -rf "$PLAYDIR"
 echo "cli_test: $((total - failed))/$total checks passed"
 [ "$failed" -eq 0 ]

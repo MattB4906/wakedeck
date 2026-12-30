@@ -1,7 +1,8 @@
 // ClientLauncher: the Launcher that opens the configured client once the
 // service is ready. Moonlight is found through Launch Services or in the usual
 // folders; a custom client is whatever executable or .app bundle the profile
-// names. Arguments may contain {host}, replaced by the computer's address.
+// names. Arguments may contain {host}, replaced by the computer's address. A stream
+// gets the options of the picked quality (StreamArguments.h).
 #pragma once
 
 #include <QObject>

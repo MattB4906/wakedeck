@@ -22,6 +22,7 @@
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QTextBrowser>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -39,6 +40,11 @@
 #include "app/SystemServices.h"
 #include "app/UrlCommand.h"
 #include "app/WaitProgress.h"
+#include "app/window/ExplanationPanel.h"
+#include "app/window/QuestionPanel.h"
+#include "app/window/RunHeader.h"
+#include "app/window/StateWords.h"
+#include "app/window/StepsView.h"
 #include "engine/BatchChecker.h"
 #include "engine/ClientLauncher.h"
 #include "engine/Moonlight.h"
@@ -47,6 +53,7 @@
 #include "engine/Session.h"
 #include "engine/Tailscale.h"
 #include "engine/TimingHistory.h"
+#include "fake_run.h"
 
 #include <QFileOpenEvent>
 #include <QJsonArray>
@@ -58,98 +65,6 @@ using wakedeck::app::MainWindow;
 using wakedeck::app::ProfileEditorDialog;
 
 namespace {
-
-class FakeProbe final : public Probe {
-public:
-    FakeProbe(ProbeResult result, int delayMs, QObject* parent) : Probe(parent), result_(std::move(result)), delayMs_(delayMs) {}
-    void start() override {
-        QTimer::singleShot(delayMs_, this, [this] { emit finished(result_); });
-    }
-
-private:
-    ProbeResult result_;
-    int delayMs_;
-};
-
-class FakeWaker final : public Waker {
-public:
-    FakeWaker(bool ok, QObject* parent) : Waker(parent), ok_(ok) {}
-    void start() override {
-        QTimer::singleShot(0, this, [this] {
-            emit finished(ok_, ok_ ? QStringLiteral("10 packets to 192.0.2.255 (ports 9 x5, 7 x5)")
-                                   : QStringLiteral("0 of 10 packets to 192.0.2.255; cannot open a UDP socket"));
-        });
-    }
-
-private:
-    bool ok_;
-};
-
-class FakeLauncher final : public Launcher {
-public:
-    // Reports its process ids even when it fails, so the tests show that a
-    // failed launch is never watched.
-    FakeLauncher(bool ok, qint64 pid, qint64 runningPid, QObject* parent, std::function<void()> onStart = {})
-        : Launcher(parent), ok_(ok), pid_(pid), runningPid_(runningPid), onStart_(std::move(onStart)) {}
-    QString describe() const override { return QStringLiteral("fake client"); }
-    qint64 launchedPid() const override { return pid_; }
-    qint64 runningPid() const override { return runningPid_ > 0 ? runningPid_ : pid_; }
-    void start() override {
-        if (onStart_) onStart_();
-        QTimer::singleShot(0, this, [this] {
-            emit finished(ok_, ok_ ? QStringLiteral("Launched fake client") : QStringLiteral("the client /nonexistent was not found"));
-        });
-    }
-
-private:
-    bool ok_;
-    qint64 pid_;
-    qint64 runningPid_;
-    std::function<void()> onStart_;
-};
-
-struct Script {
-    std::vector<ProbeStatus> statuses{ProbeStatus::Ready};
-    bool launchOk = true;
-    bool wakeOk = true;
-    int probeDelayMs = 0;
-    qint64 launchPid = 0;   // what the fake launcher reports as the process it started
-    qint64 runningPid = 0;  // the running copy it found, when it started none (0: same as launchPid)
-    int probesCreated = 0;
-    int wakersCreated = 0;
-    QString tailscaleState;  // empty: no Tailscale reader; otherwise its state, with the computer online
-    int readersAsked = 0;    // how often the Tailscale factory was called
-    int lateReadMs = 0;      // how long the second and later reads take
-    std::function<void()> onLaunch;  // runs when the fake launcher starts, e.g. a client taking the focus
-    int awakeTaken = 0;  // sleep holds created by runs (1.4)
-    int awakeHeld = 0;   // sleep holds alive now
-};
-
-// A counting stand-in for the system's sleep hold.
-class FakeKeepAwake final : public KeepAwake {
-public:
-    explicit FakeKeepAwake(std::shared_ptr<Script> script) : script_(std::move(script)) {
-        ++script_->awakeTaken;
-        ++script_->awakeHeld;
-    }
-    ~FakeKeepAwake() override { --script_->awakeHeld; }
-
-private:
-    std::shared_ptr<Script> script_;
-};
-
-class FakeTailscaleReader final : public TailscaleReader {
-public:
-    FakeTailscaleReader(TailscaleStatus status, QObject* parent, int delayMs = 0)
-        : TailscaleReader(parent), status_(std::move(status)), delayMs_(delayMs) {}
-    void start() override {
-        QTimer::singleShot(delayMs_, this, [this] { emit finished(status_); });
-    }
-
-private:
-    TailscaleStatus status_;
-    int delayMs_;
-};
 
 class FakeDockMenu final : public app::DockMenu {
 public:
@@ -166,114 +81,10 @@ public:
     std::vector<Call> calls;
 };
 
-MainWindow::FactoriesFor fakeFactories(const std::shared_ptr<Script>& script) {
-    return [script](const Profile& profile) {
-        SessionFactories factories;
-        factories.probe = [script](const ProbeTarget&, QObject* parent) -> Probe* {
-            const std::size_t index = std::min(static_cast<std::size_t>(script->probesCreated), script->statuses.size() - 1);
-            ++script->probesCreated;
-            ProbeResult result;
-            result.status = script->statuses[index];
-            result.detail = statusName(result.status);
-            return new FakeProbe(result, script->probeDelayMs, parent);
-        };
-        factories.waker = [script](const WakeConfig&, QObject* parent) -> Waker* {
-            ++script->wakersCreated;
-            return new FakeWaker(script->wakeOk, parent);
-        };
-        if (profile.client.preset == ClientConfig::Preset::None) {
-            factories.launcher = [](QObject* parent) -> Launcher* { return new NoLauncher(parent); };
-        } else {
-            factories.launcher = [script](QObject* parent) -> Launcher* { return new FakeLauncher(script->launchOk, script->launchPid, script->runningPid, parent, script->onLaunch); };
-        }
-        factories.tailscale = [script](QObject* parent) -> TailscaleReader* {
-            ++script->readersAsked;
-            if (script->tailscaleState.isEmpty()) return nullptr;
-            TailscaleStatus status;
-            status.available = true;
-            status.backendState = script->tailscaleState;
-            TailscalePeer peer;
-            peer.dnsName = QStringLiteral("living-room-pc.example-tailnet.ts.net.");
-            peer.addresses = {QStringLiteral("100.64.0.10")};
-            peer.online = true;
-            status.peers.push_back(peer);
-            return new FakeTailscaleReader(status, parent, script->readersAsked > 1 ? script->lateReadMs : 0);
-        };
-        factories.keepAwake = [script](const QString&) -> std::unique_ptr<KeepAwake> {
-            return std::make_unique<FakeKeepAwake>(script);
-        };
-        return factories;
-    };
-}
-
-Profile sampleProfile(const QString& name, bool withWake, bool withClient) {
-    Profile profile;
-    profile.name = name;
-    profile.check.host = QStringLiteral("192.0.2.10");
-    profile.pollIntervalMs = 5;
-    profile.overallTimeoutMs = 2000;
-    if (withWake) {
-        WakeTarget target;
-        target.destination = "192.0.2.255";
-        profile.wake = WakeConfig{*MacAddress::parse("00:00:5E:00:53:2A"), target};
-    }
-    if (withClient) {
-        profile.client.preset = ClientConfig::Preset::Custom;
-        profile.client.path = QStringLiteral("/usr/bin/true");
-    }
-    return profile;
-}
-
-// A harmless stand-in for a client process: /bin/sleep, not a child of the test.
-qint64 startSleeper(int seconds) {
-    qint64 pid = 0;
-    return QProcess::startDetached(QStringLiteral("/bin/sleep"), {QString::number(seconds)}, QString(), &pid) ? pid : 0;
-}
-
-bool processGone(qint64 pid) {
-    return ::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH;
-}
-
 bool waitForRun(MainWindow& window, std::optional<Outcome>& outcome, int timeoutMs = 5000) {
     QObject::connect(&window, &MainWindow::runFinished, [&outcome](Outcome o) { outcome = o; });
     return QTest::qWaitFor([&outcome] { return outcome.has_value(); }, timeoutMs);
 }
-
-// What the fake notifier and the fake Dock progress were asked to do.
-struct SystemLog {
-    std::vector<std::pair<QString, QString>> notifications;  // title, body
-    std::vector<double> dock;                                // fractions; kDockCleared for clear()
-    bool refuse = false;                                     // the fake system says notifications are off
-    bool active = false;                                     // WakeDeck is the active application
-};
-constexpr double kDockCleared = -1.0;
-
-class FakeNotifier final : public wakedeck::app::Notifier {
-public:
-    explicit FakeNotifier(std::shared_ptr<SystemLog> log) : log_(std::move(log)) {}
-    bool available() const override { return true; }
-    void notify(const QString& title, const QString& body) override {
-        log_->notifications.emplace_back(title, body);
-        if (log_->refuse) {
-            // Later, as the real one would; twice, to show the window says it once.
-            QTimer::singleShot(0, this, [this] { emit refused(); });
-            QTimer::singleShot(0, this, [this] { emit refused(); });
-        }
-    }
-
-private:
-    std::shared_ptr<SystemLog> log_;
-};
-
-class FakeDockProgress final : public wakedeck::app::DockProgress {
-public:
-    explicit FakeDockProgress(std::shared_ptr<SystemLog> log) : log_(std::move(log)) {}
-    void setProgress(double fraction) override { log_->dock.push_back(fraction); }
-    void clear() override { log_->dock.push_back(kDockCleared); }
-
-private:
-    std::shared_ptr<SystemLog> log_;
-};
 
 std::shared_ptr<SystemLog> useFakeSystem(MainWindow& window) {
     auto log = std::make_shared<SystemLog>();
@@ -282,10 +93,6 @@ std::shared_ptr<SystemLog> useFakeSystem(MainWindow& window) {
     window.setAppActivePredicate([log] { return log->active; });
     window.setNotifyWhenReady(true);
     return log;
-}
-
-int countOf(const std::vector<double>& values, double value) {
-    return static_cast<int>(std::count(values.begin(), values.end(), value));
 }
 
 // ---- Connect on Launch (1.4) ----
@@ -322,6 +129,16 @@ public:
 private:
     QTimer timer_;
 };
+
+// The tests about quitting use clients that live for a second or two and expect
+// WakeDeck to quit at once: without the check after playing, and without taking
+// such a client for a stream that did not start. test_play covers both.
+void quitAtOnce(MainWindow& window) {
+    window.setConfirmSleepAfterPlaying(false);
+    wakedeck::app::PlaySettings settings;
+    settings.shortSessionMs = 0;
+    window.setPlaySettings(settings);
+}
 
 // The Connect on Launch mark lives in the shared test settings: every test that
 // sets it removes it again, so no other test sees a marked computer.
@@ -706,6 +523,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
         QVERIFY(waitForRun(window, outcome));
@@ -737,6 +555,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         QSignalSpy step(&window, &MainWindow::stepFinished);
         window.startOpenClient();
         QTRY_COMPARE_WITH_TIMEOUT(step.count(), 1, 5000);
@@ -756,6 +575,7 @@ private slots:
         window.setQuitWhenClientCloses(false);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
         QVERIFY(waitForRun(window, outcome));
@@ -779,6 +599,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
         QVERIFY(waitForRun(window, outcome));
@@ -804,6 +625,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
         QVERIFY(waitForRun(window, outcome));
@@ -848,6 +670,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
         QVERIFY(waitForRun(window, outcome));
@@ -886,6 +709,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         auto run = [&window] {
             std::optional<Outcome> outcome;
             QObject::connect(&window, &MainWindow::runFinished, &window, [&outcome](Outcome o) { outcome = o; },
@@ -948,6 +772,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
 
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
@@ -982,6 +807,7 @@ private slots:
         window.setQuitWhenClientCloses(false);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
         QVERIFY(waitForRun(window, outcome));
@@ -1008,6 +834,7 @@ private slots:
         window.setQuitWhenClientCloses(true);
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
         QSignalSpy steps(&window, &MainWindow::stepFinished);
         const std::vector<std::function<void()>> stepActions = {
             [&window] { window.startCheckOnly(); },
@@ -1067,6 +894,7 @@ private slots:
             MainWindow window(store, fakeFactories(script));
             window.setQuitWhenClientCloses(true);
             window.setQuitHook([&quits] { ++quits; });
+            quitAtOnce(window);
             std::optional<Outcome> outcome;
             window.startWakeAndConnect();
             if (c.cancel) QTimer::singleShot(30, &window, [&window] { window.cancelRun(); });
@@ -1443,7 +1271,7 @@ private slots:
         std::optional<Outcome> outcome;
         window.startWakeAndConnect();
         QVERIFY(waitForRun(window, outcome));
-        QCOMPARE(*outcome, Outcome::ReadyWithoutWake);
+        QCOMPARE(*outcome, Outcome::ReadyAfterWaiting);
         QVERIFY(seen);
         QVERIFY(!window.progressVisible());
         QVERIFY(log->dock.size() >= 2);
@@ -1552,7 +1380,7 @@ private slots:
             QByteArray content;
         };
         const std::vector<Case> cases = {
-            {QStringLiteral("profiles.json"), R"({"schemaVersion": 3, "profiles": [{"name": "Future PC", "check": {"host": "h"}}]})"},
+            {QStringLiteral("profiles.json"), R"({"schemaVersion": 4, "profiles": [{"name": "Future PC", "check": {"host": "h"}}]})"},
             {QStringLiteral("single.json"), R"({"schemaVersion": 2, "name": "Exported PC", "check": {"host": "h"}})"},
         };
         for (const Case& c : cases) {
@@ -1639,7 +1467,7 @@ private slots:
         useFakeSystem(window);
         QPushButton* keep = nullptr;
         for (QPushButton* button : window.findChildren<QPushButton*>()) {
-            if (button->text() == QStringLiteral("Keep waiting 1:00")) keep = button;
+            if (button->text() == QStringLiteral("Wait 1 more minute")) keep = button;
         }
         QVERIFY(keep != nullptr);
         std::optional<Outcome> outcome;
@@ -1856,6 +1684,62 @@ private slots:
                  qPrintable(window.timelineTexts().join(QLatin1Char('\n'))));
     }
 
+    void anAwakePcWithoutSunshineOffersItsButtons() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        Profile profile = sampleProfile(QStringLiteral("Living Room PC"), true, true);
+        profile.check.host = QStringLiteral("100.64.0.10");
+        profile.overallTimeoutMs = 60;
+        // The SSH user is only kept for Moonlight; the launcher is a fake all the same.
+        profile.client = ClientConfig();
+        profile.client.preset = ClientConfig::Preset::Moonlight;
+        profile.client.sshUser = QStringLiteral("player");
+        QString error;
+        QVERIFY2(store.save({profile}, &error), qPrintable(error));
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::Refused};
+        script->tailscaleState = QStringLiteral("Running");
+        script->ping = pongs(TailscalePath::Direct, QStringLiteral("192.0.2.7:41641"), 12);
+        MainWindow window(store, fakeFactories(script));
+        useFakeSystem(window);
+        const auto button = [&window](const char* text) -> QPushButton* {
+            for (QPushButton* candidate : window.findChildren<QPushButton*>()) {
+                if (candidate->text() == QLatin1String(text) && !candidate->isHidden()) return candidate;
+            }
+            return nullptr;
+        };
+        QVERIFY(!button("Open Terminal") && !button("Copy command"));
+        std::optional<Outcome> outcome;
+        window.startWakeAndConnect();
+        QVERIFY(waitForRun(window, outcome));
+        QCOMPARE(*outcome, Outcome::TimedOut);
+        QVERIFY(window.explanationVisible());
+        QVERIFY(window.whatHappenedText().contains(QStringLiteral("is awake, but Sunshine is not answering")));
+        QVERIFY(button("Open Terminal") && button("Copy command"));
+        button("Copy command")->click();
+        QVERIFY(QGuiApplication::clipboard()->text().contains(QStringLiteral("Restart-Service")));
+        button("Open Terminal")->click();  // offscreen nothing is opened, and the timeline says so
+        QVERIFY2(window.timelineTexts().constLast().contains(QStringLiteral("could not be opened")), qPrintable(window.timelineTexts().constLast()));
+
+        // The next run finds no answer at all: nothing to offer.
+        script->ping = TailscalePingResult();
+        outcome.reset();
+        window.startWakeAndConnect();
+        QVERIFY(waitForRun(window, outcome));
+        QVERIFY(window.explanationVisible());
+        QVERIFY(!button("Open Terminal") && !button("Copy command"));
+
+        // The preflight reader has captured Running, but the Mac goes offline before the last check.
+        script->statuses = {ProbeStatus::TimedOut};
+        outcome.reset();
+        window.startWakeAndConnect();
+        script->tailscaleState = QStringLiteral("Stopped");
+        QVERIFY(waitForRun(window, outcome));
+        QCOMPARE(*outcome, Outcome::TimedOut);
+        QVERIFY(window.whatHappenedText().contains(QStringLiteral("Tailscale disconnected on this Mac")));
+        QVERIFY(!button("Open Terminal") && !button("Copy command"));
+    }
+
     // ---- Editor ----
 
     void editorRoundTrip() {
@@ -1871,6 +1755,96 @@ private slots:
         const auto collected = dialog.collect(&error);
         QVERIFY2(collected.has_value(), qPrintable(error));
         QCOMPARE(toJson(*collected), toJson(profile));
+    }
+
+    void editorKeepsWhatItDoesNotShow() {
+        Profile profile = sampleProfile(QStringLiteral("Everything"), true, false);
+        profile.pollIntervalMs = 2500;  // the fields show whole seconds
+        profile.overallTimeoutMs = 90500;
+        profile.wake->homeDevice = QStringLiteral("apple-tv");
+        WakeRoute backup;
+        backup.method = WakeMethod::Command;
+        backup.program = QStringLiteral("/usr/bin/ssh");
+        backup.arguments = QStringList{QStringLiteral("pi@example.net"), QStringLiteral("wake pc")};
+        backup.timeoutSeconds = 33;
+        profile.wake->backup = backup;
+        profile.client = ClientConfig{};
+        profile.client.preset = ClientConfig::Preset::Moonlight;
+        profile.client.launchMode = QStringLiteral("stream");
+        profile.client.appName = QStringLiteral("Desktop");
+        StreamQuality away;
+        away.name = QStringLiteral("Away");
+        away.width = 1920;
+        away.height = 1080;
+        profile.client.qualities = {away};
+        profile.client.quality = QStringLiteral("Away");
+        profile.client.sshUser = QStringLiteral("player");
+
+        ProfileEditorDialog dialog(profile, false);
+        QString error;
+        auto collected = dialog.collect(&error);
+        QVERIFY2(collected.has_value(), qPrintable(error));
+        QCOMPARE(toJson(*collected), toJson(profile));
+
+        // Changing a field that is shown changes that field only.
+        dialog.findChild<QLineEdit*>(QStringLiteral("destinationEdit"))->setText(QStringLiteral("192.168.9.255"));
+        dialog.findChild<QLineEdit*>(QStringLiteral("notesEdit"))->setText(QStringLiteral("edited"));
+        Profile expected = profile;
+        expected.wake->target.destination = "192.168.9.255";
+        expected.notes = QStringLiteral("edited");
+        collected = dialog.collect(&error);
+        QVERIFY2(collected.has_value(), qPrintable(error));
+        QCOMPARE(toJson(*collected), toJson(expected));
+
+        // Qualities belong to streaming: with another choice of client they go.
+        dialog.findChild<QComboBox*>(QStringLiteral("launchCombo"))->setCurrentIndex(0);
+        collected = dialog.collect(&error);
+        QVERIFY2(collected.has_value(), qPrintable(error));
+        QVERIFY(collected->client.qualities.empty());
+        QCOMPARE(collected->client.sshUser, QStringLiteral("player"));
+    }
+
+    void editorKeepsAWakeCommand() {
+        Profile profile = sampleProfile(QStringLiteral("Command PC"), false, false);
+        profile.wake = WakeConfig::command(QStringLiteral("/usr/bin/ssh"), {QStringLiteral("pi@example.net"), QString()}, 50, 30);
+        ProfileEditorDialog dialog(profile, false);
+        QVERIFY(dialog.findChild<QCheckBox*>(QStringLiteral("wakeEnabled"))->isChecked());
+        QVERIFY(!dialog.findChild<QLineEdit*>(QStringLiteral("macEdit"))->isEnabled());
+        QVERIFY(dialog.findChild<QLineEdit*>(QStringLiteral("macEdit"))->text().isEmpty());
+        QVERIFY(!dialog.findChild<QLineEdit*>(QStringLiteral("destinationEdit"))->isEnabled());
+        QString error;
+        auto collected = dialog.collect(&error);
+        QVERIFY2(collected.has_value(), qPrintable(error));
+        QCOMPARE(toJson(*collected), toJson(profile));
+        dialog.findChild<QSpinBox*>(QStringLiteral("resendSpin"))->setValue(0);
+        collected = dialog.collect(&error);
+        QVERIFY2(collected.has_value(), qPrintable(error));
+        QVERIFY(collected->wake->method == WakeMethod::Command);
+        QCOMPARE(collected->wake->resendSeconds, 0);
+    }
+
+    void editorArgumentsMayContainSpacesAndQuotes() {
+        Profile profile = sampleProfile(QStringLiteral("Custom PC"), false, false);
+        profile.client = ClientConfig{};
+        profile.client.preset = ClientConfig::Preset::Custom;
+        profile.client.path = QStringLiteral("/usr/bin/open");
+        profile.client.arguments = QStringList{QStringLiteral("-a"), QStringLiteral("Windows App"), QString(),
+                                               QStringLiteral("say \"hi\" \\"), QStringLiteral("two\nlines")};
+        ProfileEditorDialog dialog(profile, false);
+        auto* field = dialog.findChild<QLineEdit*>(QStringLiteral("argsEdit"));
+        QVERIFY(field);
+        QString error;
+        auto collected = dialog.collect(&error);
+        QVERIFY2(collected.has_value(), qPrintable(error));
+        QCOMPARE(collected->client.arguments, profile.client.arguments);
+
+        field->setText(QStringLiteral("-a \"Remote Desktop\" {host}"));
+        collected = dialog.collect(&error);
+        QVERIFY2(collected.has_value(), qPrintable(error));
+        QCOMPARE(collected->client.arguments, (QStringList{QStringLiteral("-a"), QStringLiteral("Remote Desktop"), QStringLiteral("{host}")}));
+        field->setText(QStringLiteral("-a \"Remote Desktop"));
+        QVERIFY(!dialog.collect(&error).has_value());
+        QVERIFY2(error.contains(QStringLiteral("quote")), qPrintable(error));
     }
 
     void editorValidatesStepByStep() {
@@ -2267,6 +2241,7 @@ private slots:
 
         int quits = 0;
         window.setQuitHook([&quits] { ++quits; });
+        quitAtOnce(window);
 
         window.startWakeAndConnect();
         QTRY_VERIFY_WITH_TIMEOUT(window.isRunning(), 2000);
@@ -2280,6 +2255,57 @@ private slots:
         QVERIFY(!log->dock.empty());
         QCOMPARE(log->dock.back(), kDockCleared);
         QCOMPARE(window.quitWhenClientCloses(), true);
+    }
+
+    void aLaterResultUpdatesTheCheckAllBadgeInTheList() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("PC"), true, false)}, nullptr));
+        auto script = std::make_shared<Script>();
+        MainWindow window(store, fakeFactories(script));
+        auto* list = window.findChild<QListWidget*>(QStringLiteral("profileList"));
+        window.startCheckAll();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isRunning(), 3000);
+        QCOMPARE(list->item(0)->text(), QStringLiteral("PC — ready"));
+        script->statuses = {ProbeStatus::TimedOut};
+        window.startCheckOnly();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.isRunning(), 3000);
+        QCOMPARE(list->item(0)->text(), QStringLiteral("PC — not ready"));
+        script->statuses = {ProbeStatus::Ready};
+        std::optional<Outcome> outcome;
+        window.startWakeAndConnect();
+        QVERIFY(waitForRun(window, outcome));
+        QCOMPARE(list->item(0)->text(), QStringLiteral("PC — ready"));
+    }
+
+    void cancelIsNotOfferedWhileTheClientIsOpening() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("PC"), true, true)}, nullptr));
+        auto script = std::make_shared<Script>();
+        script->launchDelayMs = 100;
+        bool opening = false;
+        script->onLaunch = [&opening] { opening = true; };
+        MainWindow window(store, fakeFactories(script));
+        auto fakeDock = std::make_unique<FakeDockMenu>();
+        FakeDockMenu* dock = fakeDock.get();
+        window.setDockMenu(std::move(fakeDock));
+        auto* cancel = window.findChild<QPushButton*>(QStringLiteral("cancelButton"));
+        auto* cancelItem = window.findChild<QAction*>(QStringLiteral("cancelRunAction"));
+        std::optional<Outcome> outcome;
+        window.startWakeAndConnect();
+        QVERIFY(!cancel->isHidden());
+        QVERIFY(cancelItem->isEnabled());
+        QVERIFY(dock->calls.back().cancellable);
+        QTRY_VERIFY(opening);
+        QVERIFY(window.isRunning());
+        QVERIFY(cancel->isHidden());
+        QVERIFY(!cancelItem->isEnabled());
+        QVERIFY(dock->calls.back().running && !dock->calls.back().cancellable);
+        window.cancelRun();  // a click that was already on its way
+        QVERIFY(window.isRunning());
+        QVERIFY(waitForRun(window, outcome));
+        QCOMPARE(*outcome, Outcome::ReadyWithoutWake);
     }
 
     void editingRenamingAndDeletingClearCheckAllBadges() {
@@ -2880,7 +2906,8 @@ private slots:
         }
         {
             // The mark moved to another computer during the countdown: the countdown ends.
-            QVERIFY(store.save({sampleProfile(QStringLiteral("A"), true, true), sampleProfile(QStringLiteral("B"), true, true)}, nullptr));
+            // A store of its own: `store` has not seen what the window above saved.
+            QVERIFY(ProfileStore(store.path()).save({sampleProfile(QStringLiteral("A"), true, true), sampleProfile(QStringLiteral("B"), true, true)}, nullptr));
             auto script = std::make_shared<Script>();
             MainWindow window(store, fakeFactories(script));
             const auto finished = countRuns(window);
@@ -3017,10 +3044,10 @@ private slots:
             const char* object;
             const char* text;
             const char* link;
-        } items[] = {{"copyLinkConnectAction", "Wake && Connect", "wakedeck://connect/Living%20Room%20PC"},
+        } items[] = {{"copyLinkConnectAction", "Connect", "wakedeck://connect/Living%20Room%20PC"},
                      {"copyLinkCheckAction", "Check", "wakedeck://check/Living%20Room%20PC"},
                      {"copyLinkWakeAction", "Wake Only", "wakedeck://wake/Living%20Room%20PC"},
-                     {"copyLinkOpenAction", "Open Client", "wakedeck://open/Living%20Room%20PC"}};
+                     {"copyLinkOpenAction", "Open true", "wakedeck://open/Living%20Room%20PC"}};
         for (const auto& item : items) {
             QAction* action = window.findChild<QAction*>(QLatin1String(item.object));
             QVERIFY2(action != nullptr, item.object);
@@ -3235,7 +3262,7 @@ private slots:
         driver.stop();
         QVERIFY(clicked);
         QVERIFY(accepted);
-        QCOMPARE(reads, 1);  // the window's reader, handed to the editor
+        QCOMPARE(reads, 3);  // app menu, editor picker, then menu refreshed after saving
         QCOMPARE(window.profiles().front().client.appName, QStringLiteral("Steam Big Picture"));
         QCOMPARE(store.load().profiles.front().client.appName, QStringLiteral("Steam Big Picture"));
     }
@@ -3362,9 +3389,13 @@ private slots:
             QCOMPARE(aboutAct->menuRole(), QAction::AboutRole);
 
             auto* addBtn = empty.findChild<QPushButton*>(QStringLiteral("addButton"));
-            auto* editBtn = empty.findChild<QPushButton*>(QStringLiteral("editButton"));
-            auto* delBtn = empty.findChild<QPushButton*>(QStringLiteral("deleteButton"));
-            QVERIFY(addBtn && editBtn && delBtn);
+            QVERIFY(addBtn != nullptr);
+            // Edit and Delete are in the menu under the list: the same actions as in the File menu.
+            auto* listMenu = empty.findChild<QMenu*>(QStringLiteral("computerMenu"));
+            QVERIFY(listMenu != nullptr);
+            for (const char* name : {"editAction", "duplicateAction", "deleteAction"}) {
+                QVERIFY2(listMenu->actions().contains(empty.findChild<QAction*>(QLatin1String(name))), name);
+            }
 
             QVERIFY(empty.findChild<QAction*>(QStringLiteral("newAction"))->isEnabled());
             QVERIFY(addBtn->isEnabled());
@@ -3383,8 +3414,6 @@ private slots:
             for (const QString& name : emptyDisabledActions) {
                 QVERIFY2(!empty.findChild<QAction*>(name)->isEnabled(), qPrintable(name));
             }
-            QVERIFY(!editBtn->isEnabled());
-            QVERIFY(!delBtn->isEnabled());
         }
 
         // 2. Populated store with Full, No Wake, and No Client profiles.
@@ -3454,8 +3483,6 @@ private slots:
             QVERIFY2(!window.findChild<QAction*>(name)->isEnabled(), qPrintable(name));
         }
         QVERIFY(!btn("addButton")->isEnabled());
-        QVERIFY(!btn("editButton")->isEnabled());
-        QVERIFY(!btn("deleteButton")->isEnabled());
         QVERIFY(QTest::qWaitFor([&checkReady] { return checkReady.has_value(); }, 3000));
         QVERIFY(!window.isRunning());
         QVERIFY(act("checkNowAction")->isEnabled());
@@ -3468,8 +3495,6 @@ private slots:
         QVERIFY(window.isRunning());
         QVERIFY(act("cancelRunAction")->isEnabled());
         QVERIFY(!btn("addButton")->isEnabled());
-        QVERIFY(!btn("editButton")->isEnabled());
-        QVERIFY(!btn("deleteButton")->isEnabled());
         for (const QString& name : disabledWhileRunning) {
             QVERIFY2(!window.findChild<QAction*>(name)->isEnabled(), qPrintable(name));
         }
@@ -3501,7 +3526,7 @@ private slots:
         MainWindow window(ProfileStore(path), fakeFactories(std::make_shared<Script>()));
         QVERIFY(!window.storeRefusal().isEmpty());
 
-        const QStringList disabledButtons = {QStringLiteral("addButton"), QStringLiteral("editButton"), QStringLiteral("deleteButton")};
+        const QStringList disabledButtons = {QStringLiteral("addButton")};
         for (const QString& name : disabledButtons) {
             auto* button = window.findChild<QPushButton*>(name);
             QVERIFY2(button != nullptr, qPrintable(name));
@@ -3519,6 +3544,16 @@ private slots:
             QVERIFY2(action != nullptr, qPrintable(name));
             QVERIFY2(!action->isEnabled(), qPrintable(name));
         }
+
+        // Explained in the window, with nothing to press that could change the file.
+        QVERIFY(!window.findChild<QWidget*>(QStringLiteral("welcomeView"))->isHidden());
+        QVERIFY(window.findChild<QLabel*>(QStringLiteral("welcomeText"))->text().contains(QStringLiteral("Update WakeDeck")));
+        QCOMPARE(window.findChild<QLabel*>(QStringLiteral("welcomePath"))->toolTip(), window.storeRefusal());
+        for (const char* button : {"retryStoreButton", "revealStoreButton", "latestVersionButton"}) {
+            QVERIFY(window.findChild<QPushButton*>(QLatin1String(button))->isVisibleTo(&window));
+        }
+        QVERIFY(!window.findChild<QPushButton*>(QStringLiteral("welcomeSetUpButton"))->isVisibleTo(&window));
+        QVERIFY(!window.findChild<QPushButton*>(QStringLiteral("welcomeImportButton"))->isVisibleTo(&window));
 
         auto* howAction = window.findChild<QAction*>(QStringLiteral("howWakingWorksAction"));
         auto* quitAction = window.findChild<QAction*>(QStringLiteral("quitAction"));
@@ -3628,6 +3663,384 @@ private slots:
             QCOMPARE(clientTestLabel->text(), findOutput);
             launchCombo->setCurrentIndex(0);  // Open Moonlight
             QCOMPARE(clientTestLabel->text(), findOutput);
+        }
+    }
+
+    // ---- 2.0: the window ----
+
+    void theStateLineAndTheStepsSayWhatHappened() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("A"), true, true), sampleProfile(QStringLiteral("B"), true, true)}, nullptr));
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut, ProbeStatus::Ready};
+        MainWindow window(store, fakeFactories(script));
+        const auto* line = window.findChild<QLabel*>(QStringLiteral("stateLine"));
+        auto* steps = window.findChild<QWidget*>(QStringLiteral("stepsView"));
+        auto* intro = window.findChild<QLabel*>(QStringLiteral("introText"));
+        QCOMPARE(line->text(), QStringLiteral("Not checked yet"));
+        QVERIFY(steps->isHidden());
+        QVERIFY(!intro->isHidden());
+        std::optional<Outcome> outcome;
+        window.startWakeAndConnect();
+        QVERIFY(!steps->isHidden());
+        QVERIFY(intro->isHidden());
+        QVERIFY(waitForRun(window, outcome));
+        QVERIFY2(line->text().startsWith(QStringLiteral("Ready at ")) && line->text().endsWith(QStringLiteral(", true opened")),
+                 qPrintable(line->text()));
+        QVERIFY(!steps->isHidden());  // still there after the run
+
+        // Elsewhere and back: the run is gone, what was seen is still said.
+        window.selectProfile(QStringLiteral("B"));
+        QCOMPARE(line->text(), QStringLiteral("Not checked yet"));
+        QVERIFY(steps->isHidden());
+        window.selectProfile(QStringLiteral("A"));
+        QVERIFY2(line->text().startsWith(QStringLiteral("Ready when last checked, at ")), qPrintable(line->text()));
+        auto* list = window.findChild<QListWidget*>(QStringLiteral("profileList"));
+        QVERIFY(list->item(0)->data(Qt::AccessibleTextRole).toString().startsWith(QStringLiteral("A, Ready at ")));
+        QCOMPARE(list->item(1)->data(Qt::AccessibleTextRole).toString(), QStringLiteral("B, Not checked yet"));
+
+        Profile edited = *window.currentProfile();
+        edited.check.host = QStringLiteral("192.0.2.11");
+        QVERIFY(window.updateProfile(QStringLiteral("A"), edited));  // another address: nothing is known about it
+        QCOMPARE(list->item(0)->data(Qt::AccessibleTextRole).toString(), QStringLiteral("A, Not checked yet"));
+    }
+
+    void readyAndRecentDialogsDoNotSendAnUnrequestedWake() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::Ready};
+        MainWindow window(store, fakeFactories(script));
+        useFakeSystem(window);
+        auto* ready = window.findChild<QAction*>(QStringLiteral("readinessAction"));
+        QVERIFY(ready && !ready->isEnabled());
+        QVERIFY(!window.findChild<QAction*>(QStringLiteral("automaticUpdatesAction"))->isChecked());
+        QVERIFY(window.findChild<QAction*>(QStringLiteral("savePcCheckAction"))->isEnabled());
+        QVERIFY(window.addProfile(sampleProfile(QStringLiteral("PC"), true, false)));
+        QVERIFY(ready->isEnabled());
+        bool inspected = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* start = dialog->findChild<QPushButton*>(QStringLiteral("startWakeTest"));
+            auto* body = dialog->findChild<QTextBrowser*>();
+            if (start && body && QTest::qWaitFor([&] { return start->isEnabled(); }, 3000) &&
+                !body->toPlainText().isEmpty() && script->probesCreated == 1 && script->wakersCreated == 0) {
+                start->click();
+                inspected = QTest::qWaitFor([&] { return start->isEnabled(); }, 3000) && script->probesCreated == 2;
+            }
+            dialog->reject();
+        });
+        ready->trigger();
+        QVERIFY(inspected);
+        QCOMPARE(script->wakersCreated, 0);
+        QVERIFY(!window.isRunning());
+        window.startWakeAndConnect();
+        std::optional<Outcome> outcome;
+        QVERIFY(waitForRun(window, outcome));
+        QString contents;
+        QTimer::singleShot(0, &window, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            if (auto* body = dialog->findChild<QTextBrowser*>()) contents = body->toPlainText();
+            dialog->reject();
+        });
+        window.findChild<QAction*>(QStringLiteral("recentRunsAction"))->trigger();
+        QVERIFY2(contents.contains(QStringLiteral("PC")), qPrintable(contents));
+    }
+
+    void outsideEditKeepsFocusAndConflictingChanges() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        Profile pc = sampleProfile(QStringLiteral("PC"), true, false);
+        QVERIFY(store.save({pc}, nullptr));
+        MainWindow window(store, fakeFactories(std::make_shared<Script>()));
+        window.setStoreWatchDelaysMs(30, 30);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto* list = window.findChild<QListWidget*>(QStringLiteral("profileList"));
+        list->setFocus();
+        QTRY_VERIFY(list->hasFocus());
+        pc.notes = QStringLiteral("Outside");
+        QVERIFY(store.save({pc}, nullptr));
+        QTRY_COMPARE(window.currentProfile()->notes, pc.notes);
+        QVERIFY(list->hasFocus());
+
+        Profile local = pc;
+        local.notes = QStringLiteral("Typed in editor");
+        pc.notes = QStringLiteral("Simultaneous edit");
+        QVERIFY(store.save({pc}, nullptr));
+        QVERIFY(window.updateProfile(local.name, local));
+        const auto saved = store.load();
+        QCOMPARE(saved.profiles.size(), std::size_t(2));
+        QCOMPARE(saved.profiles.front().notes, pc.notes);
+        QCOMPARE(saved.profiles.back().notes, local.notes);
+        QVERIFY(saved.profiles.back().name != pc.name);
+    }
+
+    void outsideEditWaitsForRunToEnd() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        Profile pc = sampleProfile(QStringLiteral("PC"), true, false);
+        pc.overallTimeoutMs = 10000;
+        QVERIFY(store.save({pc}, nullptr));
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        MainWindow window(store, fakeFactories(script));
+        window.setStoreWatchDelaysMs(10, 10);
+        window.startWakeAndConnect();
+        pc.notes = QStringLiteral("Outside");
+        QVERIFY(store.save({pc}, nullptr));
+        QTest::qWait(150);
+        QVERIFY(window.isRunning());
+        QVERIFY(window.currentProfile()->notes != pc.notes);
+        window.cancelRun();
+        QTRY_COMPARE(window.currentProfile()->notes, pc.notes);
+    }
+
+    void stepLinesAreShortAndHonest() {
+        app::RunStep step;
+        step.id = app::StepId::Wake;
+        step.state = app::StepState::Done;
+        step.detail = QStringLiteral("sent at 18:02:11 (10 packets to 192.0.2.255)");
+        app::RunState state;
+        state.wakeSends = 1;
+        app::RunFacts facts;
+        facts.client = QStringLiteral("Moonlight");
+        QCOMPARE(app::stepLineDetail(step, state, facts), QStringLiteral("Sent"));
+        state.wakeSends = 3;
+        QCOMPARE(app::stepLineDetail(step, state, facts), QStringLiteral("Sent 3 times"));
+        step.state = app::StepState::Skipped;
+        QCOMPARE(app::stepLineDetail(step, state, facts), QStringLiteral("Not needed"));
+        step.id = app::StepId::Waiting;
+        step.state = app::StepState::Done;
+        step.startedAt = QDateTime::currentDateTime();
+        step.endedAt = step.startedAt.addSecs(34);
+        QCOMPARE(app::stepLineDetail(step, state, facts), QStringLiteral("After 0:34"));
+        step.state = app::StepState::Active;
+        QCOMPARE(app::stepLineTime(step, step.startedAt.addSecs(12)), QStringLiteral("0:12"));
+        step.id = app::StepId::Open;
+        QCOMPARE(app::stepLineTitle(step, facts), QStringLiteral("Open Moonlight"));
+        step.id = app::StepId::Ready;
+        step.state = app::StepState::Failed;
+        QCOMPARE(app::stepLineTitle(step, {}), QStringLiteral("Not ready"));
+
+        app::RunState wake;  // a wake request that left says nothing about the computer
+        wake.kind = app::RunKind::Wake;
+        wake.phase = app::RunPhase::Finished;
+        wake.steps = {app::RunStep{app::StepId::Wake, app::StepState::Done, {}, {}, {}}};
+        QCOMPARE(app::stateLine(wake, std::nullopt, {}).glyph, app::Glyph::Unknown);
+        QCOMPARE(app::computerStatus(QStringLiteral("PC"), wake, {}, false).text, QStringLiteral("Not checked yet"));
+    }
+
+    void connectSentenceSaysWhatWillHappen() {
+        Profile profile = sampleProfile(QStringLiteral("PC"), true, false);
+        QCOMPARE(app::connectSentence(profile), QStringLiteral("Connect wakes this computer if it does not answer and waits until it is ready."));
+        profile.client.preset = ClientConfig::Preset::Moonlight;
+        profile.client.launchMode = QStringLiteral("stream");
+        profile.client.appName = QStringLiteral("Desktop");
+        QCOMPARE(app::connectSentence(profile),
+                 QStringLiteral("Connect wakes this computer if it does not answer, waits until it is ready, then opens Desktop in Moonlight."));
+        profile.wake.reset();
+        profile.client.launchMode = QStringLiteral("open");
+        QCOMPARE(app::connectSentence(profile), QStringLiteral("Connect waits until this computer is ready and then opens Moonlight."));
+    }
+
+    void returnConnectsAndEscapeCancels() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        Profile profile = sampleProfile(QStringLiteral("PC"), true, true);
+        profile.overallTimeoutMs = 10000;
+        QVERIFY(store.save({profile}, nullptr));
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        MainWindow window(store, fakeFactories(script));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto* list = window.findChild<QListWidget*>(QStringLiteral("profileList"));
+        list->setFocus();  // where the keyboard is when choosing a computer
+        std::optional<Outcome> outcome;
+        QObject::connect(&window, &MainWindow::runFinished, [&outcome](Outcome o) { outcome = o; });
+        QTest::keyClick(list, Qt::Key_Return);
+        QVERIFY(window.isRunning());
+        auto* connectButton = window.findChild<QPushButton*>(QStringLiteral("wakeConnectButton"));
+        auto* cancelButton = window.findChild<QPushButton*>(QStringLiteral("cancelButton"));
+        QVERIFY(!connectButton->isVisible());  // Cancel stands in its place
+        QVERIFY(cancelButton->isVisible());
+        QTest::keyClick(&window, Qt::Key_Return);  // not a second run, and not a cancel
+        QVERIFY(window.isRunning());
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_VERIFY(outcome.has_value());
+        QCOMPARE(*outcome, Outcome::Cancelled);
+        QVERIFY(connectButton->isVisible());
+        QVERIFY(!cancelButton->isVisible());
+    }
+
+    void aQuestionTakesReturnAndEscape() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("PC"), true, true)}, nullptr));
+        MainWindow window(store, fakeFactories(std::make_shared<Script>()));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        app::QuestionPanel* panel = window.questionPanel();
+        QVERIFY(!panel->isVisible());
+        QStringList answers;
+        QObject::connect(panel, &app::QuestionPanel::answered, [&answers, panel](const QString& question, const QString& button) {
+            answers << question + QLatin1Char('/') + button;
+            if (button != QLatin1String("open")) panel->dismiss();
+        });
+        app::Question question;
+        question.id = QStringLiteral("appOpen");
+        question.title = QStringLiteral("Tom & Jerry is already open");
+        question.buttons = {{QStringLiteral("resume"), QStringLiteral("Resume Tom & Jerry"), {}},
+                            {QStringLiteral("open"), QStringLiteral("Open Desktop instead"), {}},
+                            {QStringLiteral("cancel"), QStringLiteral("Cancel"), {}}};
+        question.returnButton = QStringLiteral("resume");
+        question.escapeButton = QStringLiteral("cancel");
+        panel->ask(question);
+        QVERIFY(panel->isVisible());
+        QVERIFY(!window.findChild<QPushButton*>(QStringLiteral("wakeConnectButton"))->isVisible());
+        auto* resume = panel->findChild<QPushButton*>(QStringLiteral("question_resume"));
+        QCOMPARE(resume->text(), QStringLiteral("Resume Tom && Jerry"));
+        QTest::mouseClick(panel->findChild<QPushButton*>(QStringLiteral("question_open")), Qt::LeftButton);
+        question.title = QStringLiteral("Still open");  // only the text: the buttons stay the same objects
+        panel->ask(question);
+        QCOMPARE(panel->findChild<QPushButton*>(QStringLiteral("question_resume")), resume);
+        QTest::keyClick(&window, Qt::Key_Return);
+        QVERIFY(!panel->isVisible());
+        QVERIFY(!window.isRunning());  // Return answered, it did not connect
+        panel->ask(question);
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QCOMPARE(answers, (QStringList{QStringLiteral("appOpen/open"), QStringLiteral("appOpen/resume"), QStringLiteral("appOpen/cancel")}));
+        QVERIFY(!panel->choose(QStringLiteral("resume")));  // nothing is asked any more
+        QVERIFY(window.findChild<QPushButton*>(QStringLiteral("wakeConnectButton"))->isVisible());
+    }
+
+    void connectMenuAndQualityPickerAppearOnlyWithContent() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("PC"), true, true)}, nullptr));
+        MainWindow window(store, fakeFactories(std::make_shared<Script>()));
+        app::RunHeader* header = window.runHeader();
+        auto* menuButton = window.findChild<QPushButton*>(QStringLiteral("connectMenuButton"));
+        auto* quality = window.findChild<QComboBox*>(QStringLiteral("qualityPicker"));
+        QVERIFY(menuButton->isHidden());
+        QVERIFY(quality->isHidden());
+        header->setConnectChoices({{QStringLiteral("steam"), QStringLiteral("Steam & Co"), {}}});
+        header->setQualities({QStringLiteral("Home"), QStringLiteral("Away")}, QStringLiteral("Away"));
+        QVERIFY(!menuButton->isHidden());
+        QVERIFY(!quality->isHidden());
+        QCOMPARE(quality->currentText(), QStringLiteral("Away"));
+        QSignalSpy chosen(header, &app::RunHeader::connectChoiceRequested);
+        auto* choice = window.findChild<QAction*>(QStringLiteral("connectChoice_steam"));
+        QCOMPARE(choice->text(), QStringLiteral("Steam && Co"));
+        QCOMPARE(choice->menuRole(), QAction::NoRole);
+        choice->trigger();
+        QCOMPARE(chosen.size(), 1);
+        QCOMPARE(chosen.first().first().toString(), QStringLiteral("steam"));
+        header->setConnectChoices({});
+        header->setQualities({}, {});
+        QVERIFY(menuButton->isHidden());
+        QVERIFY(quality->isHidden());
+    }
+
+    void detailsAreClosedByDefaultAndRemembered() {
+        QSettings().remove(QLatin1String(MainWindow::kShowDetailsKey));
+        const auto forget = qScopeGuard([] { QSettings().remove(QLatin1String(MainWindow::kShowDetailsKey)); });
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("PC"), true, true)}, nullptr));
+        {
+            MainWindow window(store, fakeFactories(std::make_shared<Script>()));
+            QVERIFY(!window.detailsShown());
+            QVERIFY(window.findChild<QWidget*>(QStringLiteral("detailsBody"))->isHidden());
+            window.findChild<QPushButton*>(QStringLiteral("detailsToggle"))->click();
+            QVERIFY(window.detailsShown());
+            QVERIFY(!window.findChild<QWidget*>(QStringLiteral("detailsBody"))->isHidden());
+        }
+        MainWindow again(store, fakeFactories(std::make_shared<Script>()));
+        QVERIFY(again.detailsShown());
+    }
+
+    void aSmallWindowShowsTheWholeExplanation() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        Profile profile = sampleProfile(QStringLiteral("The very long name of a gaming computer that does not fit in any small window"), true, true);
+        profile.overallTimeoutMs = 60;
+        QVERIFY(store.save({profile}, nullptr));
+        auto script = std::make_shared<Script>();
+        script->statuses = {ProbeStatus::TimedOut};
+        MainWindow window(store, fakeFactories(script));
+        window.resize(720, 480);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        std::optional<Outcome> outcome;
+        window.startWakeAndConnect();
+        QVERIFY(waitForRun(window, outcome));
+        QCoreApplication::processEvents();
+        QCOMPARE(window.size(), QSize(720, 480));  // a long name does not push it wider
+        auto* name = window.findChild<QLabel*>(QStringLiteral("computerName"));
+        QCOMPARE(name->toolTip(), profile.name);
+        auto* text = window.findChild<QLabel*>(QStringLiteral("explanation"));
+        QVERIFY(text->isVisible());
+        QVERIFY2(text->height() >= text->heightForWidth(text->width()), qPrintable(QString::number(text->height())));
+        QVERIFY(!text->visibleRegion().isEmpty());  // scrolled to where it is
+        QVERIFY(text->textInteractionFlags().testFlag(Qt::TextSelectableByMouse));
+        auto* copy = window.findChild<QPushButton*>(QStringLiteral("explain_copy"));
+        QVERIFY(copy != nullptr);
+        QCOMPARE(copy->visibleRegion().boundingRect(), copy->rect());  // what can be done is in sight at once
+        copy->click();
+        QVERIFY(QApplication::clipboard()->text().contains(window.explanationText()));
+    }
+
+    void explanationTextIsNeverReadAsMarkup() {
+        app::ExplanationPanel panel;
+        panel.setContent(QStringLiteral("What happened\n- <b>x</b> & y"), {{QStringLiteral("one"), QStringLiteral("One"), {}}});
+        auto* text = panel.findChild<QLabel*>(QStringLiteral("explanation"));
+        QVERIFY2(text->text().contains(QStringLiteral("&lt;b&gt;x&lt;/b&gt; &amp; y")), qPrintable(text->text()));
+        QVERIFY(panel.offers(QStringLiteral("one")));
+        QSignalSpy triggered(&panel, &app::ExplanationPanel::triggered);
+        panel.findChild<QPushButton*>(QStringLiteral("explain_one"))->click();
+        QCOMPARE(triggered.size(), 1);
+        panel.setContent({}, {});
+        QVERIFY(panel.isHidden());
+        QVERIFY(!panel.offers(QStringLiteral("one")));
+    }
+
+    void tabGoesThroughTheWindowFromTopLeftToBottom() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("PC"), true, true)}, nullptr));
+        MainWindow window(store, fakeFactories(std::make_shared<Script>()));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const QStringList expected = {QStringLiteral("profileList"),       QStringLiteral("addButton"),  QStringLiteral("computerMenuButton"),
+                                      QStringLiteral("wakeConnectButton"), QStringLiteral("moreButton"), QStringLiteral("detailsToggle")};
+        QStringList order;
+        auto* first = window.findChild<QWidget*>(QStringLiteral("profileList"));
+        QWidget* widget = first;
+        do {
+            if (widget->isVisible() && expected.contains(widget->objectName())) order << widget->objectName();
+            widget = widget->nextInFocusChain();
+        } while (widget != first);
+        QCOMPARE(order, expected);
+        for (const QString& name : expected) {
+            QVERIFY2(window.findChild<QWidget*>(name)->focusPolicy() & Qt::TabFocus, qPrintable(name));
+        }
+    }
+
+    void everyControlHasAnAccessibleName() {
+        QTemporaryDir dir;
+        const ProfileStore store(dir.filePath(QStringLiteral("profiles.json")));
+        QVERIFY(store.save({sampleProfile(QStringLiteral("PC"), true, true)}, nullptr));
+        MainWindow window(store, fakeFactories(std::make_shared<Script>()));
+        for (const QPushButton* button : window.findChildren<QPushButton*>()) {
+            QVERIFY2(!button->accessibleName().isEmpty() || !button->text().isEmpty(), qPrintable(button->objectName()));
+        }
+        for (const char* name : {"profileList", "timeline", "qualityPicker", "waitProgress", "explanation"}) {
+            QVERIFY2(!window.findChild<QWidget*>(QLatin1String(name))->accessibleName().isEmpty(), name);
         }
     }
 };

@@ -2,6 +2,17 @@
 
 All notable changes to WakeDeck. Each version is on the [Releases page](https://github.com/MattB4906/wakedeck/releases).
 
+## [2.0.0](https://github.com/MattB4906/wakedeck/releases/tag/wakedeck-v2.0.0) - 2026-12-30
+
+- **New window and setup assistant.** Start with a PC saved in Moonlight or Tailscale, choose a wake method and test it. Connect shows each step and keeps technical details one click away.
+- **Waking from away.** Choose a home subnet router or a local command. An optional second route runs alongside the first. A slow command no longer holds up repeat packets. WakeDeck warns about overlapping networks and checks program approvals before running imported commands.
+- **Ready to Leave.** Check login expiry, home routes, Moonlight pairing and recent wakes. The guided test wakes a sleeping PC and checks it again three minutes later. Run the same checks from Terminal with `ready` and `ready --wake-test`.
+- **Moonlight sessions.** Pick an app and quality preset for one run from the window, a link or the CLI. If Sunshine reports another app in use, WakeDeck offers a choice. Checks speed up around the usual wake time.
+- **After playing.** WakeDeck can check for up to two minutes after a client it started closes. Quit immediately or keep WakeDeck open. A client that closes in under 20 seconds leaves WakeDeck open for troubleshooting.
+- **Troubleshooting.** See the last 50 runs, follow Tailscale changes and distinguish a PC that answered a ping from a Sunshine service that has yet to reply. Save the read-only Windows PC Check from Help. SSH help opens a connection or copies a command for review.
+- **Upgrade and recovery.** Profile format 3 preserves the old file on first save, checks for concurrent edits and reloads outside changes while idle. Existing wake history and preferences carry over. Manual update checks are available under Help. Daily checks start off.
+- **Timing and reporting.** Wake timing starts with the wake attempt. Partial sends, failed commands and a service that answers after waiting without a confirmed send are reported separately.
+
 ## [1.4.1](https://github.com/MattB4906/wakedeck/releases/tag/wakedeck-v1.4.1) - 2026-12-07
 
 - **CLI link generation (`wakedeck-cli profile link`).** `wakedeck-cli profile link <name> [--action connect|check|wake|open] [--store <file>]` prints a `wakedeck://` URL using the saved profile's canonical spelling and enforces the same capability checks as **File ▸ Copy Link** (refusing `wake` when wake is switched off and `open` when no client is configured). `UrlCommand` now lives in `wakedeck_engine` so the app and CLI share one parser and formatter.

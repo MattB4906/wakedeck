@@ -84,23 +84,39 @@ std::optional<UrlCommand> parseWakeDeckUrl(const QUrl& url, QString* error) {
         return std::nullopt;
     }
 
-    return UrlCommand{*action, profile};
+    const QString app = query.queryItemValue(QStringLiteral("app"), QUrl::FullyDecoded).trimmed();
+    const QString quality = query.queryItemValue(QStringLiteral("quality"), QUrl::FullyDecoded).trimmed();
+    const bool opensClient = *action == UrlAction::Connect || *action == UrlAction::Open;
+    if (!opensClient && !(app.isEmpty() && quality.isEmpty())) {
+        if (error) *error = QStringLiteral("An app or a quality can only be given with connect and open");
+        return std::nullopt;
+    }
+
+    return UrlCommand{*action, profile, app, quality};
 }
 
-QUrl formatWakeDeckUrl(UrlAction action, const QString& profileName) {
+QUrl formatWakeDeckUrl(UrlAction action, const QString& profileName, const QString& app, const QString& quality) {
     const QString name = profileName.trimmed();
     const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(name));  // everything but A-Z a-z 0-9 - . _ ~
     QUrl url;
     url.setScheme(QStringLiteral("wakedeck"));
     url.setHost(urlActionName(action));
+    QStringList parameters;
+    const auto addParameter = [&parameters](const char* key, const QString& value) {
+        if (value.trimmed().isEmpty()) return;
+        parameters << QLatin1String(key) + QLatin1Char('=') + QString::fromLatin1(QUrl::toPercentEncoding(value.trimmed()));
+    };
     // The parser splits the path at '/' and decodes it twice (QUrl::path(),
     // then fromPercentEncoding), so a name with '/' or '%' goes into the query,
     // which it decodes once.
     if (!name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('%'))) {
         url.setPath(QLatin1Char('/') + encoded, QUrl::StrictMode);
     } else {
-        url.setQuery(QStringLiteral("profile=") + encoded, QUrl::StrictMode);
+        addParameter("profile", name);
     }
+    addParameter("app", app);
+    addParameter("quality", quality);
+    if (!parameters.isEmpty()) url.setQuery(parameters.join(QLatin1Char('&')), QUrl::StrictMode);
     return url;
 }
 

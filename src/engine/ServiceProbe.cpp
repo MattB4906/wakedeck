@@ -5,6 +5,7 @@
 #include <QUrl>
 #include <QXmlStreamReader>
 #include <chrono>
+#include <utility>
 
 namespace wakedeck {
 namespace {
@@ -98,8 +99,7 @@ void SunshineProbe::start() {
         reply->deleteLater();
         const QNetworkReply::NetworkError error = reply->error();
         if (error == QNetworkReply::NoError) {
-            const ProbeResult parsed = interpretServerInfo(reply->readAll());
-            finish(parsed.status, parsed.detail);
+            finish(interpretServerInfo(reply->readAll()));
             return;
         }
         const ProbeStatus status = classify(error);
@@ -123,7 +123,7 @@ ProbeResult SunshineProbe::interpretServerInfo(const QByteArray& body) {
     result.status = ProbeStatus::NotReady;
 
     QXmlStreamReader xml(body);
-    QString hostname;
+    ServerInfo server;
     QString state;
     QString statusCode;
     bool sawRoot = false;
@@ -141,9 +141,19 @@ ProbeResult SunshineProbe::interpretServerInfo(const QByteArray& body) {
             continue;
         }
         if (name == QLatin1String("hostname")) {
-            hostname = xml.readElementText().trimmed();
+            server.hostname = xml.readElementText().trimmed();
         } else if (name == QLatin1String("state")) {
             state = xml.readElementText().trimmed();
+        } else if (name == QLatin1String("uniqueid")) {
+            server.uniqueId = xml.readElementText().trimmed();
+        } else if (name == QLatin1String("currentgame")) {
+            bool ok = false;
+            const int id = xml.readElementText().trimmed().toInt(&ok);
+            if (ok) server.currentGame = id;
+        } else if (name == QLatin1String("ServerCodecModeSupport")) {
+            bool ok = false;
+            const quint32 mask = xml.readElementText().trimmed().toUInt(&ok);
+            if (ok) server.codecMask = mask;
         }
     }
     if (xml.hasError() || !sawRoot) {
@@ -159,28 +169,30 @@ ProbeResult SunshineProbe::interpretServerInfo(const QByteArray& body) {
         return result;
     }
 
-    QString shortState = state;
     const QLatin1String prefix("SUNSHINE_SERVER_");
-    if (shortState.startsWith(prefix)) shortState.remove(0, prefix.size());
-    shortState = shortState.toLower();
-    if (shortState == QLatin1String("busy")) {
-        shortState += QStringLiteral(" (a stream is already active; Moonlight resumes it)");
-    }
+    if (state.startsWith(prefix)) state.remove(0, prefix.size());
+    server.state = state.toLower();
+    const QString shown = server.busy() ? QStringLiteral("busy (an app is open on the PC)") : server.state;
 
     result.status = ProbeStatus::Ready;
-    result.detail = hostname.isEmpty() ? QStringLiteral("state %1").arg(shortState)
-                                       : QStringLiteral("hostname %1, state %2").arg(hostname, shortState);
+    result.detail = server.hostname.isEmpty() ? QStringLiteral("state %1").arg(shown)
+                                              : QStringLiteral("hostname %1, state %2").arg(server.hostname, shown);
+    result.server = std::move(server);
     return result;
 }
 
-void SunshineProbe::finish(ProbeStatus status, const QString& detail) {
+void SunshineProbe::finish(ProbeResult result) {
     if (done_) return;
     done_ = true;
+    result.elapsedMs = static_cast<int>(elapsed_.elapsed());
+    emit finished(result);
+}
+
+void SunshineProbe::finish(ProbeStatus status, const QString& detail) {
     ProbeResult result;
     result.status = status;
     result.detail = detail;
-    result.elapsedMs = static_cast<int>(elapsed_.elapsed());
-    emit finished(result);
+    finish(std::move(result));
 }
 
 Probe* makeProbe(const ProbeTarget& target, QObject* parent) {

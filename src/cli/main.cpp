@@ -6,6 +6,7 @@
 //
 // "Sent" always means the packets left this computer. Only a check can tell
 // whether the service is actually ready.
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -20,6 +21,8 @@
 #include "ConnectCommand.h"
 #include "LaunchCommand.h"
 #include "ProfileCommand.h"
+#include "ReadyCommand.h"
+#include "WakeCommand.h"
 #include "core/MacAddress.h"
 #include "core/MagicPacket.h"
 #include "core/UdpSender.h"
@@ -40,12 +43,15 @@ void printGeneralUsage(std::ostream& out) {
         << "Usage:\n"
         << "  wakedeck-cli wake    --mac <address> --to <host>|--local-networks [options]\n"
         << "                                                               send a wake request\n"
+        << "  wakedeck-cli wake    --profile <name>                        wake a saved computer\n"
         << "  wakedeck-cli check   --host <host>|--profile <name>|--all [options]\n"
         << "                                                               ask once whether a service is ready\n"
         << "  wakedeck-cli connect --check-host <host> [options]           check, wake if needed, wait until ready\n"
         << "  wakedeck-cli connect --profile <name>                        the same, from a saved profile\n"
+        << "  wakedeck-cli ready   --profile <name> [--wake-test]          is it ready to be woken from away\n"
         << "  wakedeck-cli launch  --profile <name> [--dry-run]            open the client only\n"
-        << "  wakedeck-cli profile list|show|add|duplicate|move|remove|import|import-moonlight|export|link\n"
+        << "  wakedeck-cli profile list|show|add|duplicate|move|remove|import|import-moonlight|\n"
+        << "                       approve|export|link\n"
         << "                                                               manage saved profiles\n"
         << "  wakedeck-cli <command> --help                                options of one command\n"
         << "  wakedeck-cli --version\n";
@@ -54,8 +60,9 @@ void printGeneralUsage(std::ostream& out) {
 void printWakeUsage(std::ostream& out) {
     out << "Usage:\n"
         << "  wakedeck-cli wake --mac <address> --to <host>|--local-networks [--ports 9,7] [--repeat 5]\n"
-        << "                    [--interval-ms 100] [--dry-run]\n"
-        << "\n"
+        << "                    [--interval-ms 100] [--dry-run]\n";
+    wakedeck::cli::printRouteWakeUsage(out);
+    out << "\n"
         << "Options:\n"
         << "  --mac <address>    Target MAC: 00:00:5E:00:53:2A, 00-00-5E-00-53-2A or 00005E00532A\n"
         << "  --to <host>        Destination IPv4 address or host name, e.g. 192.168.1.255\n"
@@ -65,9 +72,17 @@ void printWakeUsage(std::ostream& out) {
         << "  --repeat <n>       Packets per port, 1-100 (default 5)\n"
         << "  --interval-ms <n>  Pause between packets in milliseconds, 0-10000 (default 100)\n"
         << "  --dry-run          Show the plan and the packet bytes without sending\n"
+        << "  --profile <name>   Wake a saved computer the way it is saved\n"
+        << "  --wake-command     Run this program instead of sending a packet; it needs a full path\n"
+        << "  --home-device      Tailscale name of the device that forwards to the home network: says\n"
+        << "                     so when Tailscale shows it offline, and sends all the same\n"
         << "\n"
-        << "Exit codes: 0 all packets sent, 1 usage error, 2 destination not resolved or no\n"
-        << "            local network found, 3 socket error or some packets not sent.\n";
+        << "Exit codes: 0 all packets sent and every command finished, 1 usage error,\n"
+        << "            2 destination not resolved, no local network found or no such profile,\n"
+        << "            3 socket error, some packets not sent or a command failed,\n"
+        << "            7 the profile runs a program that is not approved.\n"
+        << "            With a profile, a wake command, a backup or a home device, a\n"
+        << "            destination that is not resolved is 3.\n";
 }
 
 struct WakeOptions {
@@ -230,7 +245,9 @@ int runWakeLocalNetworks(const WakeOptions& options, const wakedeck::MacAddress&
     return allSent ? 0 : 3;
 }
 
-int runWake(const std::vector<std::string>& args) {
+int runWake(int argc, char** argv, const std::vector<std::string>& args) {
+    const bool help = std::any_of(args.begin(), args.end(), [](const std::string& word) { return word == "--help" || word == "-h"; });
+    if (!help && wakedeck::cli::isRouteWake(args)) return wakedeck::cli::runRouteWake(argc, argv, args);
     WakeOptions options;
     if (const auto exitCode = parseWakeArguments(args, options)) return *exitCode;
 
@@ -312,10 +329,11 @@ int main(int argc, char** argv) {
         std::cout << "wakedeck-cli " << kVersion << "\n";
         return 0;
     }
-    if (command == "wake") return runWake(args);
+    if (command == "wake") return runWake(argc, argv, args);
     if (command == "check") return wakedeck::cli::runCheck(argc, argv, args);
     if (command == "connect") return wakedeck::cli::runConnect(argc, argv, args);
     if (command == "profile") return wakedeck::cli::runProfile(args);
+    if (command == "ready") return wakedeck::cli::runReady(argc, argv, args);
     if (command == "launch") return wakedeck::cli::runLaunch(argc, argv, args);
 
     std::cerr << "error: unknown command '" << command << "'\n\n";

@@ -4,6 +4,8 @@
 #include <QFile>
 #include <algorithm>
 #include <cstring>
+#include <functional>
+#include <utility>
 
 namespace wakedeck {
 
@@ -69,6 +71,23 @@ QString defaultMoonlightPrefsPath() {
     return QDir::homePath() + QStringLiteral("/Library/Preferences/com.moonlight-stream.Moonlight.plist");
 }
 
+namespace {
+
+// `value` reads one field of a saved app, whichever way the list was stored.
+void addApp(MoonlightHost& host, const std::function<QVariant(const QString&)>& value) {
+    MoonlightApp app;
+    app.name = value(QStringLiteral("name")).toString().trimmed();
+    if (app.name.isEmpty()) return;
+    app.hidden = value(QStringLiteral("hidden")).toBool();
+    bool ok = false;
+    const int id = value(QStringLiteral("id")).toInt(&ok);
+    if (ok) app.id = id;
+    if (!app.hidden) host.apps.append(app.name);
+    host.appList.push_back(std::move(app));
+}
+
+}  // namespace
+
 MoonlightReadResult readMoonlightSettings(QSettings& settings, const QString& source) {
     const QString src = source.isEmpty() ? settings.fileName() : source;
     int size = settings.beginReadArray(QStringLiteral("hosts"));
@@ -89,6 +108,10 @@ MoonlightReadResult readMoonlightSettings(QSettings& settings, const QString& so
         if (host.name.isEmpty()) {
             host.name = settings.value(QStringLiteral("name")).toString().trimmed();
         }
+        host.uuid = settings.value(QStringLiteral("uuid")).toString().trimmed();
+        // Moonlight writes the field also for a PC that is not paired, then
+        // empty; so look whether anything is there, and keep only that.
+        host.serverCertificateSaved = !settings.value(QStringLiteral("srvcert")).toByteArray().trimmed().isEmpty();
         host.manualAddress = settings.value(QStringLiteral("manualaddress")).toString().trimmed();
         host.manualPort = settings.value(QStringLiteral("manualport")).toInt();
         host.localAddress = settings.value(QStringLiteral("localaddress")).toString().trimmed();
@@ -123,11 +146,7 @@ MoonlightReadResult readMoonlightSettings(QSettings& settings, const QString& so
         if (appCount > 0) {
             for (int a = 0; a < appCount; ++a) {
                 settings.setArrayIndex(a);
-                const QString appName = settings.value(QStringLiteral("name")).toString().trimmed();
-                const bool hidden = settings.value(QStringLiteral("hidden")).toBool();
-                if (!appName.isEmpty() && !hidden) {
-                    host.apps.append(appName);
-                }
+                addApp(host, [&settings](const QString& key) { return settings.value(key); });
             }
             settings.endArray();
         } else {
@@ -137,11 +156,7 @@ MoonlightReadResult readMoonlightSettings(QSettings& settings, const QString& so
                 for (const auto& item : appsVar.toList()) {
                     if (item.canConvert<QVariantMap>()) {
                         const QVariantMap map = item.toMap();
-                        const QString appName = map.value(QStringLiteral("name")).toString().trimmed();
-                        const bool hidden = map.value(QStringLiteral("hidden")).toBool();
-                        if (!appName.isEmpty() && !hidden) {
-                            host.apps.append(appName);
-                        }
+                        addApp(host, [&map](const QString& key) { return map.value(key); });
                     }
                 }
             }
@@ -199,6 +214,33 @@ std::vector<MoonlightAppChoice> moonlightAppChoices(const std::vector<MoonlightH
         }
     }
     return choices;
+}
+
+const MoonlightHost* findMoonlightHost(const std::vector<MoonlightHost>& hosts, const QString& uniqueId,
+                                       const QString& address, const QString& name) {
+    const auto first = [&hosts](const auto& matches) -> const MoonlightHost* {
+        const auto it = std::find_if(hosts.begin(), hosts.end(), matches);
+        return it == hosts.end() ? nullptr : &*it;
+    };
+    if (const auto* host = first([&](const MoonlightHost& h) { return sameValue(uniqueId, h.uuid); })) return host;
+    if (const auto* host = first([&](const MoonlightHost& h) {
+            return sameValue(address, h.manualAddress) || sameValue(address, h.localAddress) || sameValue(address, h.remoteAddress);
+        })) {
+        return host;
+    }
+    return first([&](const MoonlightHost& h) { return sameValue(name, h.name); });
+}
+
+const MoonlightApp* moonlightAppById(const MoonlightHost& host, int id) {
+    if (id == 0) return nullptr;
+    const auto it = std::find_if(host.appList.begin(), host.appList.end(), [id](const MoonlightApp& app) { return app.id == id; });
+    return it == host.appList.end() ? nullptr : &*it;
+}
+
+const MoonlightApp* moonlightAppByName(const MoonlightHost& host, const QString& name) {
+    const auto it = std::find_if(host.appList.begin(), host.appList.end(),
+                                 [&name](const MoonlightApp& app) { return sameValue(name, app.name); });
+    return it == host.appList.end() ? nullptr : &*it;
 }
 
 }  // namespace wakedeck

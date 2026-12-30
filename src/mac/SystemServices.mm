@@ -188,6 +188,21 @@ public:
         delete menu_;
     }
     void setState(const QStringList& profileNames, bool running, const QString& runningProfile, bool cancellable) override {
+        rebuild_ = [this, profileNames, running, runningProfile, cancellable] {
+            build(profileNames, running, runningProfile, cancellable);
+        };
+        rebuild_();
+    }
+    bool wantsApps() const override { return true; }
+    void setApps(const QString& computer, const QStringList& apps) override {
+        if (computer == appsOf_ && apps == apps_) return;
+        appsOf_ = computer;
+        apps_ = apps;
+        if (rebuild_) rebuild_();
+    }
+
+private:
+    void build(const QStringList& profileNames, bool running, const QString& runningProfile, bool cancellable) {
         menu_->clear();
         if (running) {
             QString statusText;
@@ -224,12 +239,21 @@ public:
                         emit connectRequested(name);
                     });
                 }
+                if (!apps_.isEmpty()) menu_->addSeparator();
+                for (const QString& app : std::as_const(apps_)) {
+                    QString text = QStringLiteral("%1 — %2").arg(app, appsOf_);
+                    text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+                    QObject::connect(menu_->addAction(text), &QAction::triggered, this,
+                                     [this, computer = appsOf_, app] { emit appRequested(computer, app); });
+                }
             }
         }
     }
 
-private:
     QMenu* menu_ = nullptr;
+    std::function<void()> rebuild_;
+    QString appsOf_;
+    QStringList apps_;
 };
 
 }  // namespace

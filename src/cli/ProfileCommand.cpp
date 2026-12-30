@@ -6,11 +6,15 @@
 #include <set>
 
 #include "Flags.h"
+#include "PlayFlags.h"
 #include "SessionFlags.h"
+#include "engine/ArgumentText.h"
 #include "engine/Explain.h"
 #include "engine/Moonlight.h"
 #include "engine/Profile.h"
 #include "engine/ProfileStore.h"
+#include "engine/ProgramApprovals.h"
+#include "engine/RunLog.h"
 #include "engine/TimingHistory.h"
 #include "engine/UrlCommand.h"
 
@@ -26,6 +30,10 @@ int problem(const QString& message) {
     return kExitProblem;
 }
 
+ProgramApprovals approvalsFor(const ProfileStore& store) {
+    return ProgramApprovals(ProgramApprovals::pathBeside(store.path()));
+}
+
 // Loads the store or explains why it cannot; warnings go to stderr.
 bool loadOrExplain(const ProfileStore& store, std::vector<Profile>& profiles) {
     const ProfileStore::LoadResult loaded = store.load();
@@ -35,6 +43,9 @@ bool loadOrExplain(const ProfileStore& store, std::vector<Profile>& profiles) {
         return false;
     }
     profiles = loaded.profiles;
+    // What a store from before 2.0 already ran goes on without asking. When this
+    // cannot be written, all that happens is that WakeDeck asks later.
+    approvalsFor(store).approveExisting(loaded.schemaVersion, profiles);
     return true;
 }
 
@@ -52,8 +63,23 @@ void printProfile(const Profile& profile) {
               << "  wake:   "
               << (profile.wake ? text(describe(*profile.wake) + QStringLiteral(", ") + describeResend(*profile.wake))
                                : std::string("none configured"))
-              << "\n"
-              << "  client: " << text(describe(profile.client)) << "\n";
+              << "\n";
+    if (profile.wake) {
+        if (const auto backup = profile.wake->backupConfig()) {
+            // A backup command runs once; backup packets go along whenever the request is sent again.
+            std::cout << "  backup: " << text(describe(*backup)) << (backup->method == WakeMethod::Command ? ", sent once" : "") << "\n";
+        }
+        if (!profile.wake->homeDevice.isEmpty()) {
+            std::cout << "  home device: " << text(visibleText(profile.wake->homeDevice)) << "\n";
+        }
+    }
+    std::cout << "  client: " << text(describe(profile.client)) << "\n";
+    const StreamQuality* selected = profile.client.selectedQuality();
+    for (const StreamQuality& quality : profile.client.qualities) {
+        std::cout << "  quality \"" << text(visibleText(quality.name)) << "\"" << (&quality == selected ? " (picked)" : "") << ": "
+                  << text(describe(quality)) << "\n";
+    }
+    if (!profile.client.sshUser.isEmpty()) std::cout << "  ssh user: " << text(profile.client.sshUser) << "\n";
     if (!profile.notes.isEmpty()) std::cout << "  notes:  " << text(profile.notes) << "\n";
 }
 
@@ -109,6 +135,11 @@ int add(const ProfileStore& store, const Flags& flags) {
     upsertProfile(profiles, profile);
     if (const int rc = saveOrExplain(store, profiles)) return rc;
     std::cout << "Saved profile \"" << text(name) << "\" to " << text(store.path()) << "\n";
+    // Whoever typed the programs here has seen them.
+    QString why;
+    if (!approvalsFor(store).approve(programsToApprove(profile), &why)) {
+        std::cerr << "warning: could not approve its programs: " << text(why) << "\n";
+    }
     printProfile(profile);
     return 0;
 }
@@ -124,6 +155,26 @@ int remove(const ProfileStore& store, const QString& name) {
     if (!TimingHistory(TimingHistory::pathBeside(store.path())).remove(name, &error)) {
         std::cerr << "warning: could not remove its timing history: " << text(error) << "\n";
     }
+    if (!RunLog(RunLog::pathBeside(store.path())).remove(name, &error)) {
+        std::cerr << "warning: could not remove its recent runs: " << text(error) << "\n";
+    }
+    return 0;
+}
+
+int approve(const ProfileStore& store, const QString& name) {
+    std::vector<Profile> profiles;
+    if (!loadOrExplain(store, profiles)) return kExitProblem;
+    const Profile* profile = findProfile(profiles, name);
+    if (!profile) return problem(QStringLiteral("profile \"%1\" not found in %2").arg(name, store.path()));
+    const std::vector<ProgramUse> uses = programsToApprove(*profile);
+    if (uses.empty()) {
+        std::cout << "\"" << text(profile->name) << "\" runs no program that needs approval.\n";
+        return 0;
+    }
+    QString error;
+    if (!approvalsFor(store).approve(uses, &error)) return problem(error);
+    std::cout << "Approved for \"" << text(profile->name) << "\":\n";
+    for (const ProgramUse& use : uses) std::cout << "  " << text(describe(use)) << "\n";
     return 0;
 }
 
@@ -140,6 +191,12 @@ int importFile(const ProfileStore& store, const QString& file, bool replace) {
     if (const int rc = saveOrExplain(store, profiles)) return rc;
     std::cout << "Imported profile \"" << text(profile->name) << "\" into " << text(store.path()) << "\n";
     printProfile(*profile);
+    const std::vector<ProgramUse> waiting = approvalsFor(store).unapproved(*profile);
+    if (!waiting.empty()) {
+        std::cout << "\nThis profile runs programs on this Mac that you have not approved yet:\n";
+        for (const ProgramUse& use : waiting) std::cout << "  " << text(describe(use)) << "\n";
+        std::cout << "If you know and want them, approve them with: wakedeck-cli profile approve <name>\n";
+    }
     return 0;
 }
 
@@ -263,7 +320,7 @@ int importMoonlight(const ProfileStore& store, const Flags& flags) {
     return 0;
 }
 
-int link(const ProfileStore& store, const QString& name, const std::optional<QString>& actionText) {
+int link(const ProfileStore& store, const QString& name, const std::optional<QString>& actionText, const Flags& flags) {
     UrlAction action = UrlAction::Connect;
     if (actionText.has_value()) {
         const std::optional<UrlAction> parsed = parseUrlAction(*actionText);
@@ -284,7 +341,18 @@ int link(const ProfileStore& store, const QString& name, const std::optional<QSt
     if (action == UrlAction::Open && profile->client.preset == ClientConfig::Preset::None) {
         return problem(QStringLiteral("profile \"%1\" has no client configured").arg(profile->name));
     }
-    std::cout << formatWakeDeckUrl(action, profile->name).toString(QUrl::FullyEncoded).toStdString() << "\n";
+    if ((action == UrlAction::Check || action == UrlAction::Wake) && (flags.has("--app") || flags.has("--quality"))) {
+        return usageError("--app and --quality only make sense with connect and open", printProfileUsage);
+    }
+    PlayChoice choice;
+    std::string error;
+    Profile chosen = *profile;
+    if (!playChoiceFromFlags(flags, choice, error) || !applyPlayFlags(flags, chosen, error)) {
+        return problem(QString::fromStdString(error));
+    }
+    if (!choice.app.isEmpty()) choice.app = chosen.client.appName;  // as saved, not as typed
+    if (choice.quality) choice.quality = chosen.client.quality;
+    std::cout << formatWakeDeckUrl(action, profile->name, choice.app, choice.quality.value_or(QString())).toString(QUrl::FullyEncoded).toStdString() << "\n";
     return 0;
 }
 
@@ -296,20 +364,27 @@ void printProfileUsage(std::ostream& out) {
            "  wakedeck-cli profile show <name>\n"
            "  wakedeck-cli profile add --name <name> --check-host <host> [--check-port 47989] [--check sunshine|tcp]\n"
            "                           [--probe-timeout-ms 2000] [--poll-s 3] [--timeout-s 120]\n"
-           "                           [--mac <address> --to <host>|--local-networks [--ports 9,7] [--repeat 5]\n"
-           "                            [--interval-ms 100] [--resend-s 15]]\n"
+           "                           [ways to wake it, see below]\n"
            "                           [--client none|moonlight|custom] [--client-path <path>]\n"
-           "                           [--launch open|stream] [--app <name>] [--notes <text>] [--replace]\n"
+           "                           [--client-args \"<arguments>\"] [--launch open|stream] [--app <name>]\n"
+           "                           [--notes <text>] [--replace]\n"
            "  wakedeck-cli profile duplicate <name> [<new-name>] [--replace]\n"
            "  wakedeck-cli profile move <name> --to <top|bottom|1..N>\n"
            "  wakedeck-cli profile remove <name>\n"
            "  wakedeck-cli profile import <file.json> [--replace]\n"
+           "  wakedeck-cli profile approve <name>\n"
            "  wakedeck-cli profile import-moonlight [--from <file>] [--replace] [--dry-run]\n"
            "  wakedeck-cli profile export <name> <file.json>\n"
-           "  wakedeck-cli profile link <name> [--action connect|check|wake|open]\n"
+           "  wakedeck-cli profile link <name> [--action connect|check|wake|open] [--app <name>] [--quality <name>]\n"
            "\n"
            "Every form accepts --store <file> to use another profiles file. The default is\n"
            "~/Library/Application Support/WakeDeck/profiles.json. Names are matched without regard to case.\n"
+           "\n"
+        << kWakeUsage <<
+           "\n"
+           "A profile can make WakeDeck run a program: a wake command, a client of your own, or Moonlight in\n"
+           "an unusual place. `add` approves the programs you type. `import` never does: read what it lists,\n"
+           "then `approve` shows and approves exactly those programs and arguments.\n"
            "\n"
            "Exit codes: 0 done, 1 usage error, 2 not found, already exists, or a file problem.\n";
 }
@@ -332,7 +407,7 @@ int runProfile(const std::vector<std::string>& args) {
         printProfileUsage(std::cout);
         return 0;
     }
-    if (flags.positional.empty()) return usageError("a subcommand is required: list, show, add, remove, duplicate, move, import, import-moonlight, export or link", printProfileUsage);
+    if (flags.positional.empty()) return usageError("a subcommand is required: list, show, add, remove, duplicate, move, import, import-moonlight, approve, export or link", printProfileUsage);
 
     const ProfileStore store(flags.has("--store") ? QString::fromStdString(flags.valueOr("--store", ""))
                                                   : ProfileStore::defaultPath());
@@ -368,6 +443,10 @@ int runProfile(const std::vector<std::string>& args) {
         if (extra != 1) return usageError("remove needs exactly one profile name", printProfileUsage);
         return remove(store, positional(1));
     }
+    if (sub == "approve") {
+        if (extra != 1) return usageError("approve needs exactly one profile name", printProfileUsage);
+        return approve(store, positional(1));
+    }
     if (sub == "import") {
         if (extra != 1) return usageError("import needs exactly one file", printProfileUsage);
         return importFile(store, positional(1), flags.has("--replace"));
@@ -383,17 +462,17 @@ int runProfile(const std::vector<std::string>& args) {
     if (sub == "link") {
         if (extra != 1) return usageError("link needs exactly one profile name", printProfileUsage);
         for (const auto& entry : flags.values) {
-            if (entry.first != "--store" && entry.first != "--action") {
-                return usageError("link only accepts --action and --store", printProfileUsage);
+            if (entry.first != "--store" && entry.first != "--action" && entry.first != "--app" && entry.first != "--quality") {
+                return usageError("link only accepts --action, --app, --quality and --store", printProfileUsage);
             }
         }
         if (!flags.switches.empty()) {
-            return usageError("link only accepts --action and --store", printProfileUsage);
+            return usageError("link only accepts --action, --app, --quality and --store", printProfileUsage);
         }
         const std::optional<QString> actionText =
             flags.has("--action") ? std::optional<QString>(QString::fromStdString(flags.valueOr("--action", "")))
                                   : std::nullopt;
-        return link(store, positional(1), actionText);
+        return link(store, positional(1), actionText, flags);
     }
     return usageError("unknown subcommand '" + sub + "'", printProfileUsage);
 }

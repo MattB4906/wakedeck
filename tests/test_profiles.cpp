@@ -3,17 +3,23 @@
 // in a temporary folder; the real profiles file is never touched.
 #include <QtTest>
 
+#include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
+#include <QSet>
 #include <QTemporaryDir>
 #include <chrono>
 
+#include "engine/ArgumentText.h"
 #include "engine/Profile.h"
 #include "engine/ProfileStore.h"
+#include "engine/ProgramApprovals.h"
 #include "engine/TimingHistory.h"
 
 using namespace wakedeck;
@@ -51,6 +57,51 @@ bool writeText(const QString& path, const QByteArray& text) {
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
     file.write(text);
     return true;
+}
+
+QByteArray readBytes(const QString& path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+// Files written by the real wakedeck-cli 1.1.0 and 1.4.1, with invented computers.
+const QString kVersion1Fixture = QStringLiteral(WAKEDECK_FIXTURES_DIR "/profiles-v1.json");
+const QString kVersion2Fixture = QStringLiteral(WAKEDECK_FIXTURES_DIR "/profiles-v2.json");
+
+// A profile that uses everything version 3 adds.
+Profile version3Profile() {
+    Profile profile = fullProfile();
+    profile.wake->homeDevice = QStringLiteral("apple-tv");
+    WakeRoute backup;
+    backup.method = WakeMethod::Command;
+    backup.program = QStringLiteral("/usr/bin/ssh");
+    backup.arguments = QStringList{QStringLiteral("pi@example.net"), QStringLiteral("wake-pc"), QString()};
+    backup.timeoutSeconds = 45;
+    profile.wake->backup = backup;
+    StreamQuality home;
+    home.name = QStringLiteral("Home");
+    StreamQuality away;
+    away.name = QStringLiteral("Away");
+    away.width = 1920;
+    away.height = 1080;
+    away.fps = 60;
+    away.bitrateKbps = 20000;
+    away.hdr = QStringLiteral("off");
+    away.codec = QStringLiteral("H.264");
+    profile.client.qualities = {home, away};
+    profile.client.quality = QStringLiteral("Away");
+    profile.client.sshUser = QStringLiteral("HOMELAB\\player-1");
+    return profile;
+}
+
+Profile customProfile(const QString& program, const QStringList& arguments) {
+    Profile profile;
+    profile.name = QStringLiteral("Custom PC");
+    profile.check.host = QStringLiteral("pc.example.net");
+    profile.client.preset = ClientConfig::Preset::Custom;
+    profile.client.path = program;
+    profile.client.arguments = arguments;
+    return profile;
 }
 
 QStringList filesStartingWith(const QString& dir, const QString& prefix) {
@@ -134,9 +185,9 @@ private slots:
         QCOMPARE(profile->wake->destinationMode, WakeDestination::Address);
         QCOMPARE(profile->wake->resendSeconds, 15);
         QCOMPARE(profile->toSessionConfig().resendIntervalMs, 15000);
-        // Written back as version 2, with both new fields spelled out.
+        // Written back as version 3, with both new fields spelled out.
         const QJsonObject json = toJson(*profile);
-        QCOMPARE(json.value(QStringLiteral("schemaVersion")).toInt(), 2);
+        QCOMPARE(json.value(QStringLiteral("schemaVersion")).toInt(), 3);
         QCOMPARE(json.value(QStringLiteral("wake")).toObject().value(QStringLiteral("destinationMode")).toString(), QStringLiteral("address"));
         QCOMPARE(json.value(QStringLiteral("wake")).toObject().value(QStringLiteral("resendSeconds")).toInt(), 15);
     }
@@ -205,7 +256,7 @@ private slots:
         QTest::newRow("bad preset") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "steam"}})") << QStringLiteral("preset");
         QTest::newRow("bad launch mode") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"launchMode": "fly"}})") << QStringLiteral("launchMode");
         QTest::newRow("arguments not list") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"arguments": "x"}})") << QStringLiteral("arguments");
-        QTest::newRow("newer schema") << QByteArray(R"({"schemaVersion": 3, "name": "X", "check": {"host": "h"}})") << QStringLiteral("newer");
+        QTest::newRow("newer schema") << QByteArray(R"({"schemaVersion": 4, "name": "X", "check": {"host": "h"}, "aFieldFromTheFuture": 1})") << QStringLiteral("newer");
         QTest::newRow("schema zero") << QByteArray(R"({"schemaVersion": 0, "name": "X", "check": {"host": "h"}})") << QStringLiteral("schemaVersion");
         // Schema version 2: the destination mode and the resend interval.
         QTest::newRow("bad destination mode") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "destinationMode": "everywhere"}})") << QStringLiteral("destinationMode");
@@ -229,6 +280,42 @@ private slots:
         QTest::newRow("unknown check field") << QByteArray(R"({"name": "X", "check": {"host": "h", "timeoutMS": 9}})") << QStringLiteral("timeoutMS");
         QTest::newRow("unknown wake field") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "port": 9}})") << QStringLiteral("\"port\"");
         QTest::newRow("unknown client field") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "app": "Desktop"}})") << QStringLiteral("\"app\"");
+        // Schema version 3: commands, the backup, the home device, qualities and the SSH user.
+        QTest::newRow("command without program") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command"}})") << QStringLiteral("needs a program");
+        QTest::newRow("command with a relative program") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "bin/wake"}})") << QStringLiteral("full path");
+        QTest::newRow("command with a resource path") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": ":/wake"}})") << QStringLiteral("full path");
+        QTest::newRow("command arguments not a list") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "arguments": "a b"}})") << QStringLiteral("wake.arguments");
+        QTest::newRow("command arguments not text") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "arguments": [1]}})") << QStringLiteral("wake.arguments");
+        QTest::newRow("command with a NUL") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "arguments": ["a\u0000b"]}})") << QStringLiteral("NUL");
+        QTest::newRow("command time limit zero") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "timeoutSeconds": 0}})") << QStringLiteral("timeoutSeconds");
+        QTest::newRow("command time limit too long") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "timeoutSeconds": 121}})") << QStringLiteral("timeoutSeconds");
+        QTest::newRow("command with a destination") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "destination": "d"}})") << QStringLiteral("wake.destination is only used");
+        QTest::newRow("command with a bad mac") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "mac": "nope"}})") << QStringLiteral("wake.mac");
+        QTest::newRow("packet with a program") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "program": "/x"}})") << QStringLiteral("wake.program is only used");
+        QTest::newRow("home device not text") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "homeDevice": 5}})") << QStringLiteral("homeDevice");
+        QTest::newRow("backup not an object") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "backup": "ssh"}})") << QStringLiteral("wake.backup");
+        QTest::newRow("backup in the backup") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "backup": {"method": "command", "program": "/x", "backup": null}}})") << QStringLiteral("\"backup\"");
+        QTest::newRow("backup with a resend") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "backup": {"method": "command", "program": "/x", "resendSeconds": 5}}})") << QStringLiteral("resendSeconds");
+        QTest::newRow("backup with a home device") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "backup": {"method": "command", "program": "/x", "homeDevice": "d"}}})") << QStringLiteral("homeDevice");
+        QTest::newRow("backup without destination") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"mac": "00:00:5E:00:53:2A", "destination": "d", "backup": {"method": "magicPacket"}}})") << QStringLiteral("wake.backup.destination");
+        QTest::newRow("backup without any mac") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "backup": {"destination": "d"}}})") << QStringLiteral("wake.backup.mac");
+        QTest::newRow("qualities not a list") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": {}}})") << QStringLiteral("qualities");
+        QTest::newRow("quality without a name") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": " "}]}})") << QStringLiteral("name");
+        QTest::newRow("quality names differ only by case") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "Away"}, {"name": " AWAY "}]}})") << QStringLiteral("two qualities");
+        QTest::newRow("quality width alone") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "width": 1920}]}})") << QStringLiteral("both width and height");
+        QTest::newRow("quality too small") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "width": 639, "height": 360}]}})") << QStringLiteral("640x360");
+        QTest::newRow("quality too large") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "width": 7680, "height": 4321}]}})") << QStringLiteral("7680x4320");
+        QTest::newRow("quality fps") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "fps": 9}]}})") << QStringLiteral("fps");
+        QTest::newRow("quality bitrate") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "bitrateKbps": 499}]}})") << QStringLiteral("bitrateKbps");
+        QTest::newRow("quality hdr") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "hdr": "yes"}]}})") << QStringLiteral("hdr");
+        QTest::newRow("quality codec") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "codec": "hevc"}]}})") << QStringLiteral("codec");
+        QTest::newRow("quality unknown field") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A", "fpss": 60}]}})") << QStringLiteral("\"fpss\"");
+        QTest::newRow("too many qualities") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "Q0"}, {"name": "Q1"}, {"name": "Q2"}, {"name": "Q3"}, {"name": "Q4"}, {"name": "Q5"}, {"name": "Q6"}, {"name": "Q7"}, {"name": "Q8"}, {"name": "Q9"}, {"name": "Q10"}, {"name": "Q11"}, {"name": "Q12"}]}})") << QStringLiteral("at most 12");
+        QTest::newRow("picked quality missing") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "qualities": [{"name": "A"}], "quality": "B"}})") << QStringLiteral("not in the list");
+        QTest::newRow("ssh user with a space") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "sshUser": "a b"}})") << QStringLiteral("sshUser");
+        QTest::newRow("ssh user as an option") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "launchMode": "stream", "appName": "D", "sshUser": "-oProxyCommand"}})") << QStringLiteral("hyphen");
+        QTest::newRow("qualities without stream mode") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "client": {"preset": "moonlight", "qualities": [{"name": "A"}]}})") << QStringLiteral("stream mode");
+        QTest::newRow("schema fractional") << QByteArray(R"({"name": "X", "check": {"host": "h"}, "schemaVersion": 1.5})") << QStringLiteral("schemaVersion");
     }
 
     void consistentClientsAreAccepted() {
@@ -306,11 +393,11 @@ private slots:
         QVERIFY(profile->notes.contains(QStringLiteral("Fictional")));
         QCOMPARE(profile->wake->destinationMode, WakeDestination::Address);
         QCOMPARE(profile->wake->resendSeconds, 15);
-        // The shipped file is version 2 and spells out both new fields.
+        // The shipped file is version 3 and spells out these fields.
         QFile file(QStringLiteral(WAKEDECK_EXAMPLES_DIR "/example-profile.json"));
         QVERIFY(file.open(QIODevice::ReadOnly));
         const QJsonObject json = QJsonDocument::fromJson(file.readAll()).object();
-        QCOMPARE(json.value(QStringLiteral("schemaVersion")).toInt(), 2);
+        QCOMPARE(json.value(QStringLiteral("schemaVersion")).toInt(), 3);
         QVERIFY(json.value(QStringLiteral("wake")).toObject().contains(QStringLiteral("destinationMode")));
         QVERIFY(json.value(QStringLiteral("wake")).toObject().contains(QStringLiteral("resendSeconds")));
     }
@@ -443,10 +530,10 @@ private slots:
         QCOMPARE(filesStartingWith(dir.path(), QStringLiteral("profiles.json.")).size(), 0);
     }
 
-    void version3StoreIsRefusedAndLeftUntouched() {
+    void version4StoreIsRefusedAndLeftUntouched() {
         QTemporaryDir dir;
         const QString path = dir.filePath(QStringLiteral("profiles.json"));
-        const QByteArray content = R"({"schemaVersion": 3, "profiles": [{"name": "Future", "check": {"host": "h"}}]})";
+        const QByteArray content = R"({"schemaVersion": 4, "profiles": [{"name": "Future", "check": {"host": "h"}}]})";
         QVERIFY(writeText(path, content));
         const ProfileStore store(path);
         const ProfileStore::LoadResult loaded = store.load();
@@ -468,7 +555,7 @@ private slots:
             QString reason;
         };
         const std::vector<Case> cases = {
-            {QStringLiteral("newer.json"), R"({"schemaVersion": 3, "profiles": []})", QStringLiteral("newer WakeDeck")},
+            {QStringLiteral("newer.json"), R"({"schemaVersion": 4, "profiles": []})", QStringLiteral("newer WakeDeck")},
             {QStringLiteral("single.json"), R"({"schemaVersion": 2, "name": "X", "check": {"host": "h"}})",
              QStringLiteral("single profile")},
         };
@@ -516,7 +603,7 @@ private slots:
         QVERIFY(!QFile::exists(ProfileStore(path).v1BackupPath()));  // reading alone never writes
     }
 
-    void version2RoundTripThroughTheStore() {
+    void localNetworksRoundTripThroughTheStore() {
         QTemporaryDir dir;
         const QString path = dir.filePath(QStringLiteral("profiles.json"));
         const ProfileStore store(path);
@@ -535,9 +622,9 @@ private slots:
         QFile file(path);
         QVERIFY(file.open(QIODevice::ReadOnly));
         const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-        QCOMPARE(root.value(QStringLiteral("schemaVersion")).toInt(), 2);
+        QCOMPARE(root.value(QStringLiteral("schemaVersion")).toInt(), 3);
         for (const QJsonValue& entry : root.value(QStringLiteral("profiles")).toArray()) {
-            QCOMPARE(entry.toObject().value(QStringLiteral("schemaVersion")).toInt(), 2);
+            QCOMPARE(entry.toObject().value(QStringLiteral("schemaVersion")).toInt(), 3);
         }
         QVERIFY(!QFile::exists(store.v1BackupPath()));  // a new store needs no backup
     }
@@ -559,12 +646,13 @@ private slots:
         QCOMPARE(backup.readAll(), original);  // the version 1 file, byte for byte
         backup.close();
 
-        // Later saves replace a version 2 file: the backup stays as it was.
+        // Later saves replace a version 3 file: the backup stays as it was.
         std::vector<Profile> more = loaded.profiles;
         more.push_back(fullProfile());
         QVERIFY2(store.save(more, &error), qPrintable(error));
         // Even another version 1 file in its place never overwrites the first backup.
         QVERIFY(writeText(path, R"({"schemaVersion": 1, "profiles": []})"));
+        QVERIFY(store.load().ok);  // since 2.0 a change made by someone else has to be read first
         QVERIFY2(store.save(more, &error), qPrintable(error));
         QVERIFY(backup.open(QIODevice::ReadOnly));
         QCOMPARE(backup.readAll(), original);
@@ -804,6 +892,527 @@ private slots:
         QCOMPARE(list[1].name, QStringLiteral("C"));
         QCOMPARE(list[2].name, QStringLiteral("D"));
         QCOMPARE(list[3].name, QStringLiteral("A"));
+    }
+
+    // ---- Version 3 ----
+
+    void version3RoundTripKeepsEveryField() {
+        const Profile original = version3Profile();
+        QString error;
+        const auto restored = profileFromJson(toJson(original), &error);
+        QVERIFY2(restored.has_value(), qPrintable(error));
+        QCOMPARE(toJson(*restored), toJson(original));
+        QCOMPARE(restored->wake->homeDevice, QStringLiteral("apple-tv"));
+        QVERIFY(restored->wake->backup.has_value());
+        QCOMPARE(restored->wake->backup->method, WakeMethod::Command);
+        QCOMPARE(restored->wake->backup->program, QStringLiteral("/usr/bin/ssh"));
+        QCOMPARE(restored->wake->backup->arguments, original.wake->backup->arguments);
+        QCOMPARE(restored->wake->backup->timeoutSeconds, 45);
+        QCOMPARE(restored->client.qualities.size(), std::size_t(2));
+        QCOMPARE(restored->client.qualities[0].width, 0);
+        QCOMPARE(restored->client.qualities[0].hdr, QStringLiteral("default"));
+        QCOMPARE(restored->client.qualities[1].name, QStringLiteral("Away"));
+        QCOMPARE(restored->client.qualities[1].width, 1920);
+        QCOMPARE(restored->client.qualities[1].height, 1080);
+        QCOMPARE(restored->client.qualities[1].fps, 60);
+        QCOMPARE(restored->client.qualities[1].bitrateKbps, 20000);
+        QCOMPARE(restored->client.qualities[1].hdr, QStringLiteral("off"));
+        QCOMPARE(restored->client.qualities[1].codec, QStringLiteral("H.264"));
+        QVERIFY(restored->client.selectedQuality() == &restored->client.qualities[1]);
+        QCOMPARE(restored->client.sshUser, QStringLiteral("HOMELAB\\player-1"));
+        QCOMPARE(describe(restored->client.qualities[0]), QStringLiteral("Moonlight's own settings"));
+        QCOMPARE(describe(restored->client.qualities[1]), QStringLiteral("1920x1080, 60 fps, 20000 kbps, HDR off, codec H.264"));
+
+        QTemporaryDir dir;
+        const QString file = dir.filePath(QStringLiteral("exported.json"));
+        QVERIFY2(ProfileStore::writeProfileFile(original, file, &error), qPrintable(error));
+        const auto imported = ProfileStore::readProfileFile(file, &error);
+        QVERIFY2(imported.has_value(), qPrintable(error));
+        QCOMPARE(toJson(*imported), toJson(original));
+    }
+
+    void aCommandWakesWithoutAMac() {
+        QString error;
+        const char* const json =
+            R"({"schemaVersion": 3, "name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/usr/bin/ssh", "arguments": ["pi@example.net", "wake %2 pc"]}})";
+        const auto profile = profileFromJson(parse(json), &error);
+        QVERIFY2(profile.has_value(), qPrintable(error));
+        QCOMPARE(profile->wake->method, WakeMethod::Command);
+        QVERIFY(!profile->wake->hasMac());
+        QCOMPARE(profile->wake->timeoutSeconds, 20);
+        QCOMPARE(profile->wake->resendSeconds, 0);  // a command runs once unless told otherwise
+        QCOMPARE(profile->toSessionConfig().resendIntervalMs, 0);
+        const QJsonObject wake = toJson(*profile).value(QStringLiteral("wake")).toObject();
+        QVERIFY(!wake.contains(QStringLiteral("mac")));
+        QVERIFY(!wake.contains(QStringLiteral("ports")));
+        const auto again = profileFromJson(toJson(*profile), &error);
+        QVERIFY2(again.has_value(), qPrintable(error));
+        QCOMPARE(toJson(*again), toJson(*profile));
+        QCOMPARE(describe(*profile->wake), QStringLiteral("command /usr/bin/ssh pi@example.net \"wake %2 pc\" (up to 20 s)"));
+    }
+
+    void aPacketBackupUsesTheMainRoutesMac() {
+        Profile profile = fullProfile();
+        QVERIFY(!profile.wake->backupConfig().has_value());
+        WakeRoute backup;
+        backup.destinationMode = WakeDestination::LocalNetworks;
+        profile.wake->backup = backup;
+        QString error;
+        const auto restored = profileFromJson(toJson(profile), &error);
+        QVERIFY2(restored.has_value(), qPrintable(error));
+        QVERIFY(!restored->wake->backup->mac.has_value());
+        const auto config = restored->wake->backupConfig();
+        QVERIFY(config.has_value());
+        QVERIFY(config->mac == profile.wake->mac);
+        QCOMPARE(config->destinationMode, WakeDestination::LocalNetworks);
+        QCOMPARE(config->resendSeconds, 0);
+        QVERIFY(!config->backup.has_value());
+
+        // A MAC beside a command is kept, because only the backup needs it.
+        const char* const json =
+            R"({"name": "X", "check": {"host": "h"}, "wake": {"method": "command", "program": "/x", "mac": "00:00:5E:00:53:2C", "backup": {"destination": "192.168.1.255"}}})";
+        const auto command = profileFromJson(parse(json), &error);
+        QVERIFY2(command.has_value(), qPrintable(error));
+        QCOMPARE(QString::fromStdString(command->wake->backupConfig()->mac.toString()), QStringLiteral("00:00:5E:00:53:2C"));
+        QCOMPARE(toJson(*profileFromJson(toJson(*command), &error)), toJson(*command));
+    }
+
+    // ---- Settings carry over from 1.0 to 1.4.1 ----
+
+    void version1StoreCarriesOverFieldByField() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("profiles.json"));
+        QVERIFY(QFile::copy(kVersion1Fixture, path));
+        const QByteArray original = readBytes(path);
+
+        const auto verify = [](const ProfileStore::LoadResult& loaded) {
+            QVERIFY2(loaded.ok, qPrintable(loaded.error));
+            QVERIFY2(loaded.warning.isEmpty(), qPrintable(loaded.warning));
+            QCOMPARE(loaded.profiles.size(), std::size_t(4));
+
+            const Profile& living = loaded.profiles[0];
+            QCOMPARE(living.name, QStringLiteral("Living Room PC"));
+            QCOMPARE(living.notes, QString::fromUtf8("Suspends itself after 30 minutes. Citt\xC3\xA0 & co: \"quoted\" \\ back"));
+            QCOMPARE(living.check.kind, ProbeKind::Sunshine);
+            QCOMPARE(living.check.host, QStringLiteral("living-room-pc.example.net"));
+            QCOMPARE(living.check.port, quint16(47989));
+            QCOMPARE(living.check.timeoutMs, 2500);
+            QCOMPARE(living.pollIntervalMs, 4000);
+            QCOMPARE(living.overallTimeoutMs, 240000);
+            QVERIFY(living.wake.has_value());
+            QCOMPARE(living.wake->method, WakeMethod::MagicPacket);
+            QCOMPARE(QString::fromStdString(living.wake->mac.toString()), QStringLiteral("00:00:5E:00:53:2A"));
+            QCOMPARE(living.wake->destinationMode, WakeDestination::Address);
+            QCOMPARE(living.wake->target.destination, std::string("192.168.1.255"));
+            QCOMPARE(living.wake->target.ports, (std::vector<std::uint16_t>{9, 7, 40000}));
+            QCOMPARE(living.wake->target.repeat, 3u);
+            QCOMPARE(living.wake->target.interval.count(), 50);
+            QCOMPARE(living.wake->resendSeconds, 15);  // what 1.2 to 1.4.1 make of a version 1 file
+            QCOMPARE(living.toSessionConfig().resendIntervalMs, 15000);
+            QCOMPARE(living.client.preset, ClientConfig::Preset::Moonlight);
+            QCOMPARE(living.client.launchMode, QStringLiteral("stream"));
+            QCOMPARE(living.client.appName, QStringLiteral("Desktop"));
+            QVERIFY(living.client.path.isEmpty());
+
+            const Profile& office = loaded.profiles[1];
+            QCOMPARE(office.name, QStringLiteral("Office PC"));
+            QCOMPARE(office.check.kind, ProbeKind::Tcp);
+            QCOMPARE(office.check.port, quint16(3389));
+            QCOMPARE(office.wake->target.destination, std::string("office-router.example.net"));
+            QCOMPARE(office.client.preset, ClientConfig::Preset::Custom);
+            QCOMPARE(office.client.path, QStringLiteral("/usr/bin/open"));
+            QCOMPARE(office.client.arguments, (QStringList{QStringLiteral("-a"), QStringLiteral("Windows App"),
+                                                           QStringLiteral("rdp://full%20address=s:{host}"), QString()}));
+
+            const Profile& always = loaded.profiles[2];
+            QCOMPARE(always.name, QStringLiteral("Always On"));
+            QVERIFY(!always.wake.has_value());
+            QCOMPARE(always.pollIntervalMs, 1500);
+            QCOMPARE(always.client.preset, ClientConfig::Preset::None);
+
+            const Profile& attic = loaded.profiles[3];
+            QCOMPARE(attic.name, QStringLiteral("attic pc"));
+            QCOMPARE(attic.client.preset, ClientConfig::Preset::Moonlight);
+            QCOMPARE(attic.client.launchMode, QStringLiteral("open"));
+            QCOMPARE(attic.client.path, QStringLiteral("/Users/player/Games/Moonlight.app"));
+
+            for (const Profile& profile : loaded.profiles) {  // nothing new is switched on
+                if (profile.wake) {
+                    QVERIFY(profile.wake->homeDevice.isEmpty());
+                    QVERIFY(!profile.wake->backup.has_value());
+                }
+                QVERIFY(profile.client.qualities.empty());
+                QVERIFY(profile.client.quality.isEmpty());
+                QVERIFY(profile.client.sshUser.isEmpty());
+            }
+        };
+
+        const ProfileStore store(path);
+        const ProfileStore::LoadResult loaded = store.load();
+        verify(loaded);
+        if (QTest::currentTestFailed()) return;
+        QCOMPARE(loaded.schemaVersion, 1);
+        QCOMPARE(readBytes(path), original);  // reading alone writes nothing
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files), QStringList{QStringLiteral("profiles.json")});
+
+        QString error;
+        QVERIFY2(store.save(loaded.profiles, &error), qPrintable(error));
+        QCOMPARE(readBytes(dir.filePath(QStringLiteral("profiles.v1-backup.json"))), original);
+        QVERIFY(!QFile::exists(store.backupPath(2)));
+        const ProfileStore::LoadResult upgraded = ProfileStore(path).load();
+        QCOMPARE(upgraded.schemaVersion, 3);
+        verify(upgraded);
+    }
+
+    void version2StoreCarriesOver() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("profiles.json"));
+        QVERIFY(QFile::copy(kVersion2Fixture, path));
+        const QByteArray original = readBytes(path);
+        const ProfileStore store(path);
+        const ProfileStore::LoadResult loaded = store.load();
+        QVERIFY2(loaded.ok, qPrintable(loaded.error));
+        QVERIFY2(loaded.warning.isEmpty(), qPrintable(loaded.warning));
+        QCOMPARE(loaded.schemaVersion, 2);
+        QCOMPARE(readBytes(path), original);
+
+        QString error;
+        QVERIFY2(store.save(loaded.profiles, &error), qPrintable(error));
+        QCOMPARE(readBytes(dir.filePath(QStringLiteral("profiles.v2-backup.json"))), original);
+        QVERIFY(!QFile::exists(store.v1BackupPath()));
+
+        // Every field 1.4.1 wrote is in the new file with the same value, in the same order.
+        const QJsonArray before = QJsonDocument::fromJson(original).object().value(QStringLiteral("profiles")).toArray();
+        const QJsonArray after = QJsonDocument::fromJson(readBytes(path)).object().value(QStringLiteral("profiles")).toArray();
+        QCOMPARE(before.size(), 5);
+        QCOMPARE(after.size(), before.size());
+        for (int i = 0; i < before.size(); ++i) {
+            const QJsonObject was = before.at(i).toObject();
+            const QJsonObject is = after.at(i).toObject();
+            for (const QString& key : was.keys()) {
+                if (key == QLatin1String("schemaVersion")) continue;
+                if (!was.value(key).isObject()) {
+                    QCOMPARE(is.value(key), was.value(key));
+                    continue;
+                }
+                const QJsonObject part = was.value(key).toObject();
+                for (const QString& field : part.keys()) QCOMPARE(is.value(key).toObject().value(field), part.value(field));
+            }
+        }
+        const ProfileStore::LoadResult again = ProfileStore(path).load();
+        QCOMPARE(again.profiles.size(), std::size_t(5));
+        QCOMPARE(again.profiles[3].wake->resendSeconds, 45);
+        QCOMPARE(again.profiles[4].wake->destinationMode, WakeDestination::LocalNetworks);
+        QCOMPARE(again.profiles[4].wake->resendSeconds, 0);
+        for (std::size_t i = 0; i < 5; ++i) QCOMPARE(toJson(again.profiles[i]), toJson(loaded.profiles[i]));
+    }
+
+    void olderBackupsAreNeverOverwritten() {
+        // 1.4.1 already kept a version 1 file; the version 2 file gets its own copy, once.
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("profiles.json"));
+        QVERIFY(writeText(dir.filePath(QStringLiteral("profiles.v1-backup.json")), "kept by 1.4.1"));
+        QVERIFY(QFile::copy(kVersion2Fixture, path));
+        const ProfileStore store(path);
+        QVERIFY(store.save(store.load().profiles, nullptr));
+        QCOMPARE(readBytes(store.v1BackupPath()), QByteArray("kept by 1.4.1"));
+        QCOMPARE(readBytes(store.backupPath(2)), readBytes(kVersion2Fixture));
+
+        QVERIFY(writeText(path, R"({"schemaVersion": 2, "profiles": []})"));
+        QVERIFY(store.load().ok);
+        QVERIFY(store.save({fullProfile()}, nullptr));
+        QCOMPARE(readBytes(store.backupPath(2)), readBytes(kVersion2Fixture));
+    }
+
+    void historyFrom14CarriesOver() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("history.json"));
+        const QByteArray original =
+            R"({"computers": {"living room pc": [{"at": "2026-12-01T18:30:00Z", "ms": 26000}, {"at": "2026-12-02T18:30:00Z", "ms": 34000}]}, "schemaVersion": 1})";
+        QVERIFY(writeText(path, original));
+        const TimingHistory history(path);
+        QCOMPARE(history.entries(QStringLiteral("Living Room PC")).size(), std::size_t(2));
+        QCOMPARE(history.learned(QStringLiteral("Living Room PC"))->lastMs, qint64(34000));
+        QCOMPARE(readBytes(path), original);
+    }
+
+    // ---- Two programs on one store ----
+
+    void aChangeMadeByAnotherProgramIsNeverOverwritten() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("profiles.json"));
+        const ProfileStore window(path);
+        const ProfileStore commandLine(path);
+        QVERIFY(!window.changedOnDisk());  // nothing read yet, so nothing to compare with
+        QVERIFY(window.load().ok);
+        QVERIFY(!window.changedOnDisk());
+
+        // A store that appears after "there is none" was read.
+        Profile other = fullProfile();
+        other.name = QStringLiteral("Added elsewhere");
+        QVERIFY(commandLine.save({other}, nullptr));
+        QVERIFY(window.changedOnDisk());
+        const QByteArray theirs = readBytes(path);
+        QString error;
+        const ProfileStore::SaveResult refused = window.save({fullProfile()}, &error);
+        QVERIFY(!refused);
+        QVERIFY(refused.conflict());
+        QVERIFY(refused.status == ProfileStore::SaveStatus::SaveConflict);
+        QVERIFY2(error.contains(QStringLiteral("changed by another program")), qPrintable(error));
+        QCOMPARE(readBytes(path), theirs);
+
+        // After reading it again, saving works, and one's own save is no change.
+        std::vector<Profile> profiles = window.load().profiles;
+        QVERIFY(!window.changedOnDisk());
+        profiles.push_back(fullProfile());
+        QVERIFY2(window.save(profiles, &error), qPrintable(error));
+        QVERIFY(!window.changedOnDisk());
+        QVERIFY2(window.save(profiles, &error), qPrintable(error));
+        QVERIFY(commandLine.changedOnDisk());
+
+        // A copy, like the one handed to the window, remembers the same.
+        const ProfileStore copy = window;
+        QVERIFY(!copy.changedOnDisk());
+        // A conflict over an old version makes no backup and approves nothing.
+        QVERIFY(writeText(path, R"({"schemaVersion": 2, "profiles": []})"));
+        QVERIFY(copy.save(profiles, &error).conflict());
+        QVERIFY(!QFile::exists(copy.backupPath(2)));
+        QVERIFY(!QFile::exists(ProgramApprovals::pathBeside(path)));
+        // A deleted store is a change too, but there is nothing to overwrite.
+        QVERIFY(QFile::remove(path));
+        QVERIFY(copy.changedOnDisk());
+        QVERIFY2(copy.save(profiles, &error), qPrintable(error));
+    }
+
+    void writersWaitForEachOtherButNotForever() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("profiles.json"));
+        const QString history = dir.filePath(QStringLiteral("history.json"));
+        const QString approvals = dir.filePath(QStringLiteral("approvals.json"));
+        const ProfileStore store(path);
+        QVERIFY(store.save({fullProfile()}, nullptr));
+        QVERIFY(TimingHistory(history).record(QStringLiteral("PC"), 1000));
+        const QByteArray before = readBytes(path);
+        const QByteArray historyBefore = readBytes(history);
+        {
+            QLockFile first(path + QStringLiteral(".lock"));
+            QLockFile second(history + QStringLiteral(".lock"));
+            QLockFile third(approvals + QStringLiteral(".lock"));
+            QVERIFY(first.tryLock() && second.tryLock() && third.tryLock());
+            QElapsedTimer timer;
+            timer.start();
+            QString error;
+            const ProfileStore::SaveResult busy = store.save({}, &error);
+            QVERIFY(!busy);
+            QVERIFY(!busy.conflict());
+            QVERIFY2(error.contains(QStringLiteral("another copy of WakeDeck")), qPrintable(error));
+            QVERIFY(!TimingHistory(history).record(QStringLiteral("PC"), 2000));
+            QVERIFY(!TimingHistory(history).remove(QStringLiteral("PC")));
+            QVERIFY(!ProgramApprovals(approvals).approve(programsToApprove(customProfile(QStringLiteral("/x"), {}))));
+            QVERIFY2(timer.elapsed() < 10000, qPrintable(QString::number(timer.elapsed())));
+            QCOMPARE(readBytes(path), before);
+            QCOMPARE(readBytes(history), historyBefore);
+        }
+        QVERIFY(store.save({}, nullptr));
+        QVERIFY(TimingHistory(history).record(QStringLiteral("PC"), 2000));
+        QCOMPARE(QDir(dir.path()).entryList({QStringLiteral("*.lock")}, QDir::Files | QDir::Hidden).size(), 0);
+    }
+
+    // ---- Which programs may run ----
+
+    void onlyProgramsOfTheUsersOwnNeedApproval() {
+        QVERIFY(programsToApprove(fullProfile()).empty());  // Moonlight found automatically, a magic packet
+        Profile moonlight = fullProfile();
+        for (const QString& usual : {QStringLiteral("/Applications/Moonlight.app"), QStringLiteral("/Applications/Moonlight.app/"),
+                                     QString(QDir::homePath() + QStringLiteral("/Applications/Moonlight.app"))}) {
+            moonlight.client.path = usual;
+            QVERIFY2(programsToApprove(moonlight).empty(), qPrintable(usual));
+        }
+        moonlight.client.path = QStringLiteral("/Applications/../tmp/Moonlight.app");
+        QCOMPARE(programsToApprove(moonlight).size(), std::size_t(1));
+
+        // Another app or quality is still the same program.
+        const auto before = programsToApprove(moonlight).front();
+        moonlight.client.appName = QStringLiteral("Another app");
+        const auto after = programsToApprove(moonlight).front();
+        QCOMPARE(ProgramApprovals::key(after.program, after.arguments), ProgramApprovals::key(before.program, before.arguments));
+
+        Profile all = customProfile(QStringLiteral("/usr/bin/open"), {QStringLiteral("rdp://{host}")});
+        all.wake = WakeConfig::command(QStringLiteral("/opt/wake"), {QStringLiteral("a b")});
+        all.wake->backup = version3Profile().wake->backup;
+        const std::vector<ProgramUse> uses = programsToApprove(all);
+        QCOMPARE(uses.size(), std::size_t(3));
+        QCOMPARE(describe(uses[0]), QStringLiteral("wakes the computer: /opt/wake \"a b\""));
+        QCOMPARE(describe(uses[1]), QStringLiteral("wakes the computer (backup): /usr/bin/ssh pi@example.net wake-pc \"\""));
+        QCOMPARE(describe(uses[2]), QStringLiteral("opens the client: /usr/bin/open rdp://{host}"));
+    }
+
+    void approvalKeysTellCommandsApart() {
+        const auto key = [](const QString& program, const QStringList& arguments) { return ProgramApprovals::key(program, arguments); };
+        const QString p = QStringLiteral("/x");
+        const QString a = QStringLiteral("a"), b = QStringLiteral("b");
+        const QStringList keys = {key(p, {}),
+                                  key(p, {QString()}),
+                                  key(p, {a, b}),
+                                  key(p, {QStringLiteral("ab")}),
+                                  key(p, {b, a}),
+                                  key(p, {QStringLiteral("a b")}),
+                                  key(QStringLiteral("/xa"), {b}),
+                                  key(p, {QStringLiteral("a1:b")}),
+                                  key(p, {a, b, QString()})};
+        QCOMPARE(QSet<QString>(keys.begin(), keys.end()).size(), keys.size());
+        // The file format: SHA-256 of "2:/x1:a".
+        QCOMPARE(key(p, {a}), QString::fromLatin1(QCryptographicHash::hash("2:/x1:a", QCryptographicHash::Sha256).toHex()));
+    }
+
+    void approvalsAreRememberedAndNarrow() {
+        QTemporaryDir dir;
+        const QString path = ProgramApprovals::pathBeside(dir.filePath(QStringLiteral("profiles.json")));
+        QCOMPARE(path, dir.filePath(QStringLiteral("approvals.json")));
+        QCOMPARE(ProgramApprovals::pathBeside(QStringLiteral("/x/work.json")), QStringLiteral("/x/work.approvals.json"));
+        const Profile profile = customProfile(QStringLiteral("/usr/bin/open"), {QStringLiteral("{host}")});
+        const ProgramApprovals approvals(path);
+        QCOMPARE(approvals.unapproved(profile).size(), std::size_t(1));
+        QVERIFY(!QFile::exists(path));
+        QString error;
+        QVERIFY2(approvals.approve(programsToApprove(profile), &error), qPrintable(error));
+        QVERIFY(ProgramApprovals(path).unapproved(profile).empty());
+        QVERIFY(ProgramApprovals(path).isApproved(*clientProgram(profile.client)));
+        // Other arguments are another command.
+        Profile changed = profile;
+        changed.client.arguments << QStringLiteral("--delete");
+        QCOMPARE(approvals.unapproved(changed).size(), std::size_t(1));
+        // The earlier approval survives the next one.
+        QVERIFY(approvals.approve(programsToApprove(changed)));
+        QVERIFY(approvals.unapproved(profile).empty());
+        QVERIFY(!readBytes(path).contains("open"));  // fingerprints only
+    }
+
+    void aDamagedApprovalsFileApprovesNothing() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("approvals.json"));
+        const Profile profile = customProfile(QStringLiteral("/usr/bin/open"), {});
+        const ProgramApprovals approvals(path);
+        for (const QByteArray& garbage : {QByteArray("not json"), QByteArray(), QByteArray("[1]"), QByteArray(R"({"approved": "all"})"),
+                                          QByteArray(R"({"schemaVersion": 1, "approved": [1, null, {}]})")}) {
+            QVERIFY(writeText(path, garbage));
+            QCOMPARE(approvals.unapproved(profile).size(), std::size_t(1));
+            // It is not a reason to approve everything a second time either.
+            QVERIFY(approvals.approveExisting(2, {profile}));
+            QCOMPARE(approvals.unapproved(profile).size(), std::size_t(1));
+        }
+        QVERIFY(approvals.approve(programsToApprove(profile)));  // replaced by a good one
+        QVERIFY(approvals.unapproved(profile).empty());
+
+        const QByteArray newer = R"({"schemaVersion": 2, "approved": []})";
+        QVERIFY(writeText(path, newer));
+        QString error;
+        QVERIFY(!approvals.approve(programsToApprove(profile), &error));
+        QVERIFY2(error.contains(QStringLiteral("newer")), qPrintable(error));
+        QCOMPARE(readBytes(path), newer);
+    }
+
+    void existingProgramsAreApprovedOnceForOlderStores() {
+        for (const QString& fixture : {kVersion1Fixture, kVersion2Fixture}) {
+            QTemporaryDir dir;
+            const QString path = dir.filePath(QStringLiteral("profiles.json"));
+            QVERIFY(QFile::copy(fixture, path));
+            const ProfileStore store(path);
+            const ProfileStore::LoadResult loaded = store.load();
+            const ProgramApprovals approvals(ProgramApprovals::pathBeside(path));
+            QCOMPARE(approvals.unapproved(loaded.profiles[1]).size(), std::size_t(1));
+            QVERIFY(approvals.approveExisting(loaded.schemaVersion, loaded.profiles));
+            for (const Profile& profile : loaded.profiles) QVERIFY(approvals.unapproved(profile).empty());
+            // Only once: whatever turns up later has to be approved.
+            const Profile later = customProfile(QStringLiteral("/tmp/later"), {});
+            QVERIFY(approvals.approveExisting(loaded.schemaVersion, {later}));
+            QCOMPARE(approvals.unapproved(later).size(), std::size_t(1));
+        }
+        // A version 3 store, or none, has no such past.
+        QTemporaryDir dir;
+        const ProgramApprovals approvals(dir.filePath(QStringLiteral("approvals.json")));
+        QVERIFY(approvals.approveExisting(3, {customProfile(QStringLiteral("/x"), {})}));
+        QVERIFY(approvals.approveExisting(0, {customProfile(QStringLiteral("/x"), {})}));
+        QVERIFY(!QFile::exists(approvals.path()));
+    }
+
+    void upgradingAStoreApprovesWhatItRanButNotWhatIsNew() {
+        // The first save by a caller that never asked for approvals: the old
+        // file's programs are approved, one imported in the same step is not.
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("profiles.json"));
+        QVERIFY(QFile::copy(kVersion1Fixture, path));
+        const ProfileStore store(path);
+        std::vector<Profile> profiles = store.load().profiles;
+        const Profile imported = customProfile(QStringLiteral("/tmp/imported"), {});
+        profiles.push_back(imported);
+        QVERIFY(store.save(profiles, nullptr));
+        const ProgramApprovals approvals(ProgramApprovals::pathBeside(path));
+        QVERIFY(approvals.unapproved(profiles[1]).empty());
+        QVERIFY(approvals.unapproved(profiles[3]).empty());
+        QCOMPARE(approvals.unapproved(imported).size(), std::size_t(1));
+    }
+
+    // ---- Arguments as text ----
+
+    void argumentsAreSplitTheWayTheyAreTyped_data() {
+        QTest::addColumn<QString>("text");
+        QTest::addColumn<QStringList>("expected");
+        const auto row = [](const char* text, const QStringList& expected) { QTest::newRow(text) << QString::fromUtf8(text) << expected; };
+        row("", {});
+        row("   ", {});
+        row("a  b\tc", {"a", "b", "c"});
+        row("\"Windows App\" x", {"Windows App", "x"});
+        row("'single \"inside\" \\ kept' x", {"single \"inside\" \\ kept", "x"});
+        row("--name=\"My Desktop\"", {"--name=My Desktop"});
+        row("\"\" ''", {"", ""});
+        row("a\\ b", {"a b"});
+        row("\\\"a\\\" it\\'s", {"\"a\"", "it's"});
+        row("HOMELAB\\player C:\\new", {"HOMELAB\\player", "C:\\new"});
+        row("\"C:\\new \\\"x\\\" \\\\\"", {"C:\\new \"x\" \\"});
+        row("{host} $HOME * ;", {"{host}", "$HOME", "*", ";"});
+        row("end\\", {"end\\"});
+    }
+
+    void argumentsAreSplitTheWayTheyAreTyped() {
+        QFETCH(QString, text);
+        QFETCH(QStringList, expected);
+        QString error;
+        const auto arguments = splitArguments(text, &error);
+        QVERIFY2(arguments.has_value(), qPrintable(error));
+        QCOMPARE(*arguments, expected);
+        QCOMPARE(*splitArguments(joinArguments(*arguments), nullptr), expected);
+    }
+
+    void everyArgumentListSurvivesTheEditor() {
+        // Every pair of arguments made of up to three of the characters that matter.
+        const QStringList pieces = {QStringLiteral(""), QStringLiteral(" "), QStringLiteral("\""), QStringLiteral("'"),
+                                    QStringLiteral("\\"), QStringLiteral("a"), QStringLiteral("\n"), QStringLiteral("\t")};
+        QStringList words;
+        for (const QString& x : pieces) {
+            for (const QString& y : pieces) {
+                for (const QString& z : pieces) words << QString(x + y + z);
+            }
+        }
+        words.removeDuplicates();
+        for (const QString& first : words) {
+            for (const QString& second : words) {
+                const QStringList list = {first, second, QStringLiteral("end")};
+                const auto back = splitArguments(joinArguments(list), nullptr);
+                if (!back || *back != list) QFAIL(qPrintable(QStringLiteral("lost: ") + joinArguments(list)));
+            }
+        }
+        QCOMPARE(joinArguments({}), QString());
+        QCOMPARE(joinArguments({QStringLiteral("-a"), QStringLiteral("Windows App"), QStringLiteral("HOMELAB\\player"), QString()}),
+                 QStringLiteral("-a \"Windows App\" HOMELAB\\player \"\""));
+        QString error;
+        QVERIFY(!splitArguments(QStringLiteral("a \"b c"), &error).has_value());
+        QVERIFY2(error.contains(QStringLiteral("quote")), qPrintable(error));
+    }
+
+    void hiddenCharactersAreShown() {
+        QCOMPARE(visibleText(QString::fromUtf8("caf\xC3\xA9 ok")), QString::fromUtf8("caf\xC3\xA9 ok"));
+        QCOMPARE(visibleText(QString::fromUtf8("a\x1b[2Kb\xE2\x80\xAE" "c\xC2\xA0" "d\ne")), QStringLiteral("a\\u{1B}[2Kb\\u{202E}c\\u{A0}d\\u{A}e"));
     }
 };
 

@@ -47,7 +47,7 @@ build: configure
 	$(CMAKE) --build $(BUILD_DIR) --parallel $(JOBS)
 
 test: build
-	cd $(BUILD_DIR) && $(CTEST) --output-on-failure
+	cd $(BUILD_DIR) && $(CTEST) --output-on-failure --parallel $(JOBS)
 
 run: build
 	$(BUILD_DIR)/wakedeck-cli $(ARGS)

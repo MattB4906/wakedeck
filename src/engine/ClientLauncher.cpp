@@ -5,15 +5,30 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTimer>
+#include <algorithm>
 #include <utility>
 
 #include "AppLocator.h"
+#include "ArgumentText.h"
+#include "StreamArguments.h"
 
 namespace wakedeck {
 namespace {
 
 bool isBundle(const QString& path) {
     return path.endsWith(QLatin1String(".app"), Qt::CaseInsensitive) && QFileInfo(path).isDir();
+}
+
+// The user approves a program with "{host}" still in its arguments, and the host
+// can change later, for example with an imported profile. So only something that
+// can be a host goes in: never an option, and nothing a shell would act on.
+QString hostArgumentError(const QString& host) {
+    const bool plain = std::all_of(host.begin(), host.end(), [](QChar c) {
+        return c.isLetterOrNumber() || c.isSurrogate() || QStringLiteral(".-_:%[]").contains(c);
+    });
+    if (plain && !host.startsWith(QLatin1Char('-'))) return {};
+    return QStringLiteral("the address to connect to is not a plain host name or address, so it is not passed to a program: %1")
+        .arg(visibleText(host));
 }
 
 // Finds Moonlight: the configured path first, then Launch Services, then the
@@ -71,6 +86,13 @@ QStringList substituteHost(const QStringList& arguments, const QString& host) {
 LaunchResolution resolveLaunch(const ClientConfig& client, const QString& host) {
     LaunchResolution resolution;
     QString error;
+    const bool passesHost = client.preset == ClientConfig::Preset::Moonlight
+                                ? client.streams()
+                                : client.arguments.join(QLatin1Char(' ')).contains(QLatin1String("{host}"));
+    if (client.preset != ClientConfig::Preset::None && passesHost) {
+        resolution.error = hostArgumentError(host);
+        if (!resolution.error.isEmpty()) return resolution;
+    }
 
     switch (client.preset) {
     case ClientConfig::Preset::None:
@@ -78,6 +100,10 @@ LaunchResolution resolveLaunch(const ClientConfig& client, const QString& host) 
         return resolution;
 
     case ClientConfig::Preset::Moonlight: {
+        if (client.streams() && (!validStreamArgument(host) || !validStreamArgument(client.appName))) {
+            resolution.error = QStringLiteral("The host and app name must not be blank or start with a dash.");
+            return resolution;
+        }
         const auto app = findMoonlight(client.path, resolution.searched);
         if (!app) {
             resolution.error = QStringLiteral("Moonlight was not found. Looked in: %1. Install it from "
@@ -85,8 +111,8 @@ LaunchResolution resolveLaunch(const ClientConfig& client, const QString& host) 
                                    .arg(resolution.searched.join(QStringLiteral("; ")));
             return resolution;
         }
-        const bool stream = client.launchMode == QLatin1String("stream");
-        const QStringList arguments = stream ? QStringList{QStringLiteral("stream"), host, client.appName} : QStringList{};
+        const bool stream = client.streams();
+        const QStringList arguments = stream ? moonlightStreamArguments(client, host) : QStringList{};
         std::optional<LaunchPlan> plan;
         if (isBundle(*app)) {
             plan = planForBundle(*app, arguments, error);
@@ -101,6 +127,9 @@ LaunchResolution resolveLaunch(const ClientConfig& client, const QString& host) 
         }
         plan->description = stream ? QStringLiteral("Moonlight, stream \"%1\" on %2").arg(client.appName, host)
                                    : QStringLiteral("Moonlight");
+        if (const StreamQuality* quality = stream ? client.selectedQuality() : nullptr) {
+            plan->description += QStringLiteral(", quality \"%1\"").arg(quality->name);
+        }
         resolution.plan = *plan;
         return resolution;
     }

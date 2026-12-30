@@ -6,12 +6,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QSaveFile>
 #include <algorithm>
 #include <limits>
 #include <utility>
 
 #include "Explain.h"
+#include "SafeFile.h"
 
 namespace wakedeck {
 namespace {
@@ -96,22 +96,7 @@ bool TimingHistory::write(const Table& table, QString* error) const {
     root[QStringLiteral("schemaVersion")] = kFileVersion;
     root[QStringLiteral("computers")] = computers;
 
-    const QFileInfo info(path_);
-    if (!QDir().mkpath(info.absolutePath())) {
-        if (error) *error = QStringLiteral("cannot create the folder %1").arg(info.absolutePath());
-        return false;
-    }
-    QSaveFile file(path_);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (error) *error = QStringLiteral("cannot write %1: %2").arg(path_, file.errorString());
-        return false;
-    }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    if (!file.commit()) {
-        if (error) *error = QStringLiteral("cannot finish writing %1: %2").arg(path_, file.errorString());
-        return false;
-    }
-    return true;
+    return writeFileAtomically(path_, QJsonDocument(root).toJson(QJsonDocument::Indented), error);
 }
 
 std::vector<TimingHistory::Entry> TimingHistory::entries(const QString& computer) const {
@@ -135,6 +120,8 @@ std::optional<LearnedTiming> TimingHistory::learned(const QString& computer) con
 }
 
 bool TimingHistory::record(const QString& computer, qint64 ms, const QDateTime& at, QString* error) const {
+    const WriteLock lock(path_);
+    if (!lock.acquired(error)) return false;
     Table table = read();
     std::vector<Entry>& entries = table[key(computer)];
     entries.push_back(Entry{at.toUTC(), std::max<qint64>(ms, 0)});
@@ -145,13 +132,18 @@ bool TimingHistory::record(const QString& computer, qint64 ms, const QDateTime& 
 }
 
 bool TimingHistory::remove(const QString& computer, QString* error) const {
+    if (!QFile::exists(path_)) return true;
+    const WriteLock lock(path_);
+    if (!lock.acquired(error)) return false;
     Table table = read();
     if (table.erase(key(computer)) == 0) return true;  // nothing on record: leave the file as it is
     return write(table, error);
 }
 
 bool TimingHistory::rename(const QString& from, const QString& to, QString* error) const {
-    if (key(from) == key(to)) return true;
+    if (key(from) == key(to) || !QFile::exists(path_)) return true;
+    const WriteLock lock(path_);
+    if (!lock.acquired(error)) return false;
     Table table = read();
     const auto old = table.find(key(from));
     const bool hadTarget = table.erase(key(to)) > 0;
