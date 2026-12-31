@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QString>
 #include <QTemporaryDir>
+#include <QUuid>
 
 #include "temp_app.h"
 
@@ -22,11 +23,14 @@ inline TempAppBundle makeAgentBundle(const QTemporaryDir& dir) {
     QDir().mkpath(app + QStringLiteral("/Contents/MacOS"));
     QFile plist(app + QStringLiteral("/Contents/Info.plist"));
     if (!plist.open(QIODevice::WriteOnly)) return TempAppBundle();
+    // Launch Services treats matching identifiers as one running app, even
+    // when parallel tests put their agents in different temporary directories.
+    const QByteArray id = QUuid::createUuid().toByteArray(QUuid::WithoutBraces);
     plist.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
                 "<plist version=\"1.0\"><dict>\n"
                 "<key>CFBundleExecutable</key><string>WakeDeckFakeAgent</string>\n"
-                "<key>CFBundleIdentifier</key><string>net.example.wakedeck.fake-agent</string>\n"
+                "<key>CFBundleIdentifier</key><string>net.example.wakedeck.fake-agent." + id + "</string>\n"
                 "<key>CFBundlePackageType</key><string>APPL</string>\n"
                 "<key>LSBackgroundOnly</key><true/>\n"
                 "</dict></plist>\n");

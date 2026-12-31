@@ -201,7 +201,8 @@ struct Test {
         script->checks = std::move(checks);
         config.check.host = host;
         config.pollIntervalMs = 5;
-        config.overallTimeoutMs = 80;
+        // Leave time for the event loop to deliver the scripted replies on a busy runner.
+        config.overallTimeoutMs = 2000;
         if (withWake) {
             WakeTarget target;
             target.destination = "192.0.2.255";
@@ -775,6 +776,7 @@ private slots:
 
     void otherEndings() {
         Test silent({ProbeStatus::TimedOut});
+        silent.config.overallTimeoutMs = 80;  // only this case needs to run out the clock
         QVERIFY(silent.run());
         QCOMPARE(silent.result, WakeTestResult::NoAnswer);
         QCOMPARE(silent.test->record()->outcome, RunOutcome::TimedOut);

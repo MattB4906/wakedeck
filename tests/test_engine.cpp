@@ -1059,7 +1059,10 @@ private slots:
     void aFailedResendDoesNotEndTheRun() {
         auto script = std::make_shared<Script>();
         script->statuses = {ProbeStatus::TimedOut};
-        script->readyAfterMs = 250;
+        // The service answers only after the retry following the failed send
+        // has completed. Starting that retry alone is insufficient.
+        script->readyAfterSends = 3;
+        script->resendDelayMs = 110;
         script->wakeResults = {true, false, true};
         SessionConfig config = quickConfig(true);
         config.pollIntervalMs = 10;
@@ -1330,14 +1333,18 @@ private slots:
     }
 
     void aSlowRouteDoesNotHoldUpTheWait() {
-        // One route is done at once, the other one after 200 ms.
+        // The first route answers immediately. Leave the other route pending
+        // unless this test needs it to finish to allow a resend.
         class SlowWaker final : public Waker {
         public:
-            SlowWaker(std::shared_ptr<Script> script, QObject* parent) : Waker(parent), script_(std::move(script)) {}
+            SlowWaker(std::shared_ptr<Script> script, bool complete, QObject* parent)
+                : Waker(parent), script_(std::move(script)), complete_(complete) {}
             void start() override {
                 script_->maxWakersInFlight = std::max(script_->maxWakersInFlight, ++script_->wakersInFlight);
                 QTimer::singleShot(0, this, [this] { announce(wakeReport(10)); });
+                if (!complete_) return;
                 QTimer::singleShot(200, this, [this] {
+                    ++script_->sendsDone;
                     --script_->wakersInFlight;
                     conclude(wakeReport(10));
                 });
@@ -1345,23 +1352,23 @@ private slots:
 
         private:
             std::shared_ptr<Script> script_;
+            bool complete_;
         };
-        const auto slow = [](const std::shared_ptr<Script>& script) {
+        const auto slow = [](const std::shared_ptr<Script>& script, bool completeFirst) {
             SessionFactories factories = fakeFactories(script);
-            factories.waker = [script](const WakeConfig&, QObject* parent) -> Waker* {
+            factories.waker = [script, completeFirst](const WakeConfig&, QObject* parent) -> Waker* {
                 ++script->wakersCreated;
-                return new SlowWaker(script, parent);
+                return new SlowWaker(script, completeFirst && script->wakersCreated == 1, parent);
             };
             return factories;
         };
         auto quick = std::make_shared<Script>();
         quick->statuses = {ProbeStatus::TimedOut, ProbeStatus::TimedOut, ProbeStatus::Ready};
-        QElapsedTimer clock;
-        clock.start();
-        Session early(quickConfig(true), slow(quick));
+        Session early(quickConfig(true), slow(quick, false));
         const Run ready = runSession(early);
         QCOMPARE(ready.outcome, std::optional<Outcome>(Outcome::ReadyAfterWake));
-        QVERIFY(clock.elapsed() < 190);
+        QCOMPARE(quick->sendsDone, 0);
+        QCOMPARE(quick->wakersInFlight, 1);
         QCOMPARE(ready.countOf(EventType::WakeSent), 1);
 
         // Its end is a line of its own, not another request, and a repeat waits for it.
@@ -1369,12 +1376,13 @@ private slots:
         silent->statuses = {ProbeStatus::TimedOut};
         SessionConfig config = quickConfig(true);
         config.resendIntervalMs = 20;
-        config.overallTimeoutMs = 350;
-        Session late(config, slow(silent));
+        config.overallTimeoutMs = 1200;
+        Session late(config, slow(silent, true));
         const Run timedOut = runSession(late);
         QCOMPARE(timedOut.outcome, std::optional<Outcome>(Outcome::TimedOut));
         QCOMPARE(silent->maxWakersInFlight, 1);
         QCOMPARE(silent->wakersCreated, 2);
+        QCOMPARE(silent->sendsDone, 1);
         QCOMPARE(late.observations().wakeSends, 1);
         QVERIFY(timedOut.hasEvent(QStringLiteral("Wake request finished: ")));
     }

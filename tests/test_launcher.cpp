@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <cerrno>
 #include <csignal>
@@ -377,6 +378,23 @@ private slots:
         QVERIFY2(outcome.pid > 0, "a directly started client must report its process id");
         QCOMPARE(outcome.runningPid, outcome.pid);
         QVERIFY(outcome.summary.contains(QStringLiteral("(process %1)").arg(outcome.pid)));
+    }
+
+    void independentAgentBundlesHaveSeparateProcesses() {
+        // The GUI tests can have their own agent open at the same time.
+        QTemporaryDir a, b;
+        const TempAppBundle first = makeAgentBundle(a);
+        const TempAppBundle other = makeAgentBundle(b);
+        QVERIFY(!first.isEmpty() && !other.isEmpty());
+        const LaunchOutcome one = runLauncher(customClient(first.path()), QStringLiteral("h"), 15000);
+        QVERIFY2(one.pid > 0, qPrintable(one.summary));
+        const auto stopOne = qScopeGuard([&] { ::kill(static_cast<pid_t>(one.pid), SIGTERM); });
+        const LaunchOutcome two = runLauncher(customClient(other.path()), QStringLiteral("h"), 15000);
+        QVERIFY2(two.pid > 0, qPrintable(two.summary));
+        const auto stopTwo = qScopeGuard([&] { ::kill(static_cast<pid_t>(two.pid), SIGTERM); });
+        QVERIFY(one.pid != two.pid);
+        QCOMPARE(two.runningPid, two.pid);
+        QVERIFY(!processGone(one.pid));
     }
 
     void openReportsANewProcessButNotARunningOne() {
