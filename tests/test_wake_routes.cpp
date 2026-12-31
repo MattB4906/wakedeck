@@ -45,6 +45,14 @@ private:
     int times_;
 };
 
+// Keep a route pending until the test has observed the other route's state.
+class HeldRoute final : public Waker {
+public:
+    void start() override { ++starts; }
+    void complete(bool ok, const QString& summary) { emit finished(ok, summary); }
+    int starts = 0;
+};
+
 struct Result {
     int count = 0;
     bool ok = false;
@@ -344,16 +352,21 @@ private slots:
     }
 
     void bothRoutesRunSideBySideAndAreNamed() {
-        auto* primary = new FakeWaker(true, QStringLiteral("10 packets"), 150);
-        auto* backup = new FakeWaker(false, QStringLiteral("no answer"), 150);
+        auto* primary = new HeldRoute;
+        auto* backup = new HeldRoute;
         MultiRouteWaker waker(primary, backup);
         QCOMPARE(primary->parent(), &waker);
         QCOMPARE(backup->parent(), &waker);
-        QElapsedTimer clock;
-        clock.start();
-        const Result result = run(waker);
-        QVERIFY(clock.elapsed() < 290);  // one after the other would take 300
-        QCOMPARE(result.count, 1);
+        Result result;
+        watch(waker, result);
+        waker.start();
+        // Both must have started before either is allowed to finish.
+        QCOMPARE(primary->starts, 1);
+        QCOMPARE(backup->starts, 1);
+        QCOMPARE(result.count, 0);
+        backup->complete(false, QStringLiteral("no answer"));
+        primary->complete(true, QStringLiteral("10 packets"));
+        QTRY_COMPARE(result.count, 1);
         QVERIFY(result.ok);
         QCOMPARE(result.summary, QStringLiteral("main route: 10 packets; backup route failed: no answer"));
         QCOMPARE(waker.results().size(), std::size_t(2));
@@ -383,13 +396,16 @@ private slots:
     }
 
     void waitsForTheSlowerRoute() {
-        MultiRouteWaker waker(new FakeWaker(true, QStringLiteral("a"), 0), new FakeWaker(true, QStringLiteral("b"), 200));
+        auto* backup = new HeldRoute;
+        MultiRouteWaker waker(new FakeWaker(true, QStringLiteral("a")), backup);
         Result result;
         watch(waker, result);
         waker.start();
-        QTest::qWait(80);
+        QTRY_VERIFY(waker.results()[0].finished);
         QCOMPARE(result.count, 0);
+        backup->complete(true, QStringLiteral("b"));
         QTRY_COMPARE(result.count, 1);
+        QVERIFY(waker.results()[1].finished);
     }
 
     void oneRouteAloneAndNone() {
@@ -434,13 +450,18 @@ private slots:
     }
 
     void aSlowSecondRouteIsAnnounced() {
-        MultiRouteWaker waker(new FakeWaker(true, QStringLiteral("a"), 0), new FakeWaker(false, QStringLiteral("b"), 200));
+        auto* backup = new HeldRoute;
+        MultiRouteWaker waker(new FakeWaker(true, QStringLiteral("a")), backup);
         waker.setPatienceMs(20);
         QStringList told;
         QObject::connect(&waker, &Waker::underway, [&told](const QString& summary) { told << summary; });
-        const Result result = run(waker);
-        QCOMPARE(told, QStringList{QStringLiteral("main route: a; backup route: still at work")});
-        QCOMPARE(result.count, 1);
+        Result result;
+        watch(waker, result);
+        waker.start();
+        QTRY_COMPARE(told, QStringList{QStringLiteral("main route: a; backup route: still at work")});
+        QCOMPARE(result.count, 0);
+        backup->complete(false, QStringLiteral("b"));
+        QTRY_COMPARE(result.count, 1);
         QCOMPARE(result.summary, QStringLiteral("main route: a; backup route failed: b"));
         // A first route that failed says nothing yet: the other may still do it.
         MultiRouteWaker hopeful(new FakeWaker(false, QStringLiteral("a"), 0), new FakeWaker(true, QStringLiteral("b"), 100));
